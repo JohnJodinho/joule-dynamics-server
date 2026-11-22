@@ -14,4 +14,8 @@ jobs:
           RENDER_API_ENDPOINT: ${{ secrets.RENDER_API_ENDPOINT }}
         run: |
           test -n "$RENDER_API_ENDPOINT"
-          curl --fail --silent --show-error --max-time 30 "$RENDER_API_ENDPOINT"
+          health_url="${RENDER_API_ENDPOINT%/}"
+          if [[ "$health_url" != */health ]]; then
+            health_url="${health_url}/health"
+          fi
+          curl --fail --silent --show-error --max-time 30 "$health_url"

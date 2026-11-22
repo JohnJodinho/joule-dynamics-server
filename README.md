@@ -372,7 +372,7 @@ Interactive Swagger documentation will be accessible at `http://localhost:10000/
 
 Render deploys the repository using the root `Dockerfile`. The container listens on Render's injected `PORT` (with `10000` as the local fallback); do not hard-code a production port in the Render dashboard.
 
-The GitHub Actions workflow `.github/workflows/render-wake.yml` calls the configured health endpoint hourly. Add the repository Actions secret `RENDER_API_ENDPOINT` with the full URL, for example `https://your-service.onrender.com/health`. No Render API token is needed because the action makes a public health request. On Render's Free plan an hourly ping wakes a sleeping service but does not keep it continuously awake; Render may spin it down again after its inactivity window.
+The GitHub Actions workflow `.github/workflows/render-wake.yml` calls `/health` hourly. Set the repository Actions secret `RENDER_API_ENDPOINT` to the Render base URL (for example `https://your-service.onrender.com`) or the full health URL; the workflow adds `/health` when needed. No Render API token is needed because the action makes a public health request. On Render's Free plan an hourly ping wakes a sleeping service but does not keep it continuously awake; Render may spin it down again after its inactivity window.
 
 The embedding service remains a separate authenticated service. Its base URL defaults to the current endpoint shown above and can be overridden with `EMBEDDING_API_BASE_URL`. Set the API key only in Render's environment and never in browser code or source control.
 
