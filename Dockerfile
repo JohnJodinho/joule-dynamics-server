@@ -7,6 +7,7 @@ ENV PYTHONPATH=/app \
     PYTHONUNBUFFERED=1
 
 WORKDIR /app
+RUN mkdir -p /app/logs && chown -R appuser:appuser /app
 
 # Install Python dependencies
 COPY requirements.txt .
