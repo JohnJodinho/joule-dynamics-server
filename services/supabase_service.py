@@ -2,11 +2,10 @@ import os
 import re
 from datetime import date as dt_date
 from supabase import create_client, Client
-from services.embedding_service import get_embedding_model
+from services.embedding_service import embed_texts
 from config import SUPABASE_URL, SUPABASE_KEY
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
-embedder = get_embedding_model()
 
 _PYTHON_SIDE_TOOLS = {"generate_data_export", "geocode_address", "suggest_actions", "generate_contact_buttons"}
 _VALID_POSITIONS = {"top", "bottom", "middle"}
@@ -358,7 +357,7 @@ async def execute_tool_rpc(func_name: str, args: dict) -> dict:
 async def search_methodology_rag(query: str, top_k: int = 3) -> list:
     """Embeds query and retrieves top matching methodology documentation chunks."""
     try:
-        vector = embedder.encode(query).tolist()
+        vector = embed_texts(query, normalize_embeddings=False)[0].tolist()
         res = supabase.rpc(
             "match_re_methodology",
             {

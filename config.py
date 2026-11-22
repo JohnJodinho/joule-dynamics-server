@@ -25,6 +25,13 @@ GROQ_FALLBACK_SYNTHESIS_MODEL = os.environ.get(
 
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
+EMBEDDING_MODEL_API_KEY = os.environ.get(
+    "EMBEDDING_MODEL_API_KEY", os.environ.get("RAG_API_KEY", "")
+)
+EMBEDDING_API_BASE_URL = os.environ.get(
+    "EMBEDDING_API_BASE_URL",
+    "https://johnalbarkaibrahim-sentimentscope.hf.space",
+).rstrip("/")
 
 APP_WRITE_PROJECT_ID = os.environ.get("APP_WRITE_PROJECT_ID", "")
 APP_WRITE_API_ENDPOINT = os.environ.get("APP_WRITE_API_ENDPOINT", "")
@@ -49,7 +56,7 @@ RESEND_FROM_ADDRESS = os.environ.get(
 )
 ALERT_BASE_URL = os.environ.get(
     "ALERT_BASE_URL",
-    os.environ.get("CONFIRMATION_BASE_URL", "https://johnalbarkaibrahim-sentimentscope.hf.space"),
+    os.environ.get("RENDER_EXTERNAL_URL", os.environ.get("CONFIRMATION_BASE_URL", "")),
 )
 SUPABASE_SERVICE_ROLE_KEY = os.environ.get(
     "SUPABASE_SERVICE_ROLE_KEY", os.environ.get("SUPABASE_KEY", "")

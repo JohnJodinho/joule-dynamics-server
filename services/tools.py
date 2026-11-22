@@ -155,10 +155,9 @@ def _get_tool_embeddings() -> np.ndarray:
     """Compute and cache normalized vector embeddings for all retrieval descriptions."""
     global _TOOL_EMBEDDINGS
     if _TOOL_EMBEDDINGS is None:
-        from services.embedding_service import get_embedding_model
-        embed_model = get_embedding_model()
+        from services.embedding_service import embed_texts
         descs = [entry["retrieval_description"] for entry in TOOL_REGISTRY]
-        _TOOL_EMBEDDINGS = embed_model.encode(descs, normalize_embeddings=True)
+        _TOOL_EMBEDDINGS = embed_texts(descs, normalize_embeddings=True)
     return _TOOL_EMBEDDINGS
 
 
@@ -181,14 +180,14 @@ def _filter_candidate_indices(categories: Optional[List[str]]) -> List[int]:
 
 
 def _rank_candidate_tools(
-    embed_model: Any,
     tool_vectors: np.ndarray,
     candidate_indices: List[int],
     user_query: str,
     top_k: int,
 ) -> List[Dict[str, Any]]:
     """Rank candidate tools by vector similarity against the user query."""
-    q_vec = embed_model.encode([user_query], normalize_embeddings=True)[0]
+    from services.embedding_service import embed_texts
+    q_vec = embed_texts([user_query], normalize_embeddings=True)[0]
     candidate_vecs = tool_vectors[candidate_indices]
     sims = candidate_vecs @ q_vec
     ranked_local_indices = np.argsort(sims)[::-1][:top_k]
@@ -226,12 +225,10 @@ def discover_tools(
 ) -> List[Dict[str, Any]]:
     """Hierarchical dynamic tool discovery ranking top-K tools for user query."""
     try:
-        from services.embedding_service import get_embedding_model
-        embed_model = get_embedding_model()
         tool_vectors = _get_tool_embeddings()
         candidate_indices = _filter_candidate_indices(categories)
         selected_tools = _rank_candidate_tools(
-            embed_model, tool_vectors, candidate_indices, user_query, top_k
+            tool_vectors, candidate_indices, user_query, top_k
         )
     except Exception:
         selected_tools = [

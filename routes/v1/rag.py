@@ -8,13 +8,12 @@ import logging
 import os
 from typing import Optional
 
-import numpy as np
 from fastapi import APIRouter, status
 from fastapi.responses import JSONResponse
 from groq import Groq
 from pydantic import BaseModel, Field
 
-from services.embedding_service import get_embedding_model
+from services.embedding_service import embed_texts
 from kb_docs import KB_DOCS
 
 logger = logging.getLogger(__name__)
@@ -24,24 +23,17 @@ router = APIRouter(
     tags=["RAG Chat — v1"],
 )
 
-_embed_model = None
 _kb_embeddings = None
 _groq_client = None
 
 
-def _get_embed_model():
-    """Lazily loads and caches the shared embedding model."""
-    global _embed_model
-    if _embed_model is None:
-        _embed_model = get_embedding_model()
-    return _embed_model
-
-
 def _get_kb_embeddings():
-    """Lazily loads and caches the pre-computed numpy knowledge base embeddings."""
+    """Lazily embeds the local knowledge base through the remote inference API."""
     global _kb_embeddings
     if _kb_embeddings is None:
-        _kb_embeddings = np.load("kb_embeddings.npy")
+        _kb_embeddings = embed_texts(
+            [doc["text"] for doc in KB_DOCS], normalize_embeddings=True
+        )
     return _kb_embeddings
 
 
@@ -73,11 +65,10 @@ class RagChatResponse(BaseModel):
 
 def _retrieve(question: str, top_k: int = 3) -> list:
     """Retrieves the top k most relevant knowledge base chunks for a question."""
-    embed = _get_embed_model()
     kb = _get_kb_embeddings()
-    q_emb = embed.encode([question], normalize_embeddings=True)[0]
+    q_emb = embed_texts([question], normalize_embeddings=True)[0]
     sims = kb @ q_emb
-    top_idx = np.argsort(sims)[::-1][:top_k]
+    top_idx = sims.argsort()[::-1][:top_k]
     return [KB_DOCS[i]["text"] for i in top_idx]
 
 
@@ -107,7 +98,14 @@ def _ask_groq(question: str, context: str, model: str = "llama-3.3-70b-versatile
 )
 def rag_chat(req: RagChatRequest):
     """Answers customer queries based on the Amara Home & Kitchen knowledge base."""
-    context_chunks = _retrieve(req.question)
+    try:
+        context_chunks = _retrieve(req.question)
+    except Exception as exc:
+        logger.error(f"Embedding service failed for RAG chat: {exc}")
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"error": {"code": "EMBEDDING_SERVICE_UNAVAILABLE", "message": "The search service is temporarily unavailable.", "retryable": True}},
+        )
     context = "\n".join(context_chunks)
     try:
         answer = _ask_groq(req.question, context, model="llama-3.3-70b-versatile")

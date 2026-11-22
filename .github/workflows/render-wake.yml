@@ -1,0 +1,17 @@
+name: Wake Render service
+
+on:
+  schedule:
+    - cron: "0 * * * *"
+  workflow_dispatch:
+
+jobs:
+  wake:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Request Render health endpoint
+        env:
+          RENDER_API_ENDPOINT: ${{ secrets.RENDER_API_ENDPOINT }}
+        run: |
+          test -n "$RENDER_API_ENDPOINT"
+          curl --fail --silent --show-error --max-time 30 "$RENDER_API_ENDPOINT"

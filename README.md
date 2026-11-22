@@ -6,7 +6,7 @@
 [![Supabase](https://img.shields.io/badge/Supabase-PostgreSQL_%26_pgvector-3ECF8E?style=for-the-badge&logo=supabase&logoColor=white)](https://supabase.com)
 [![Resend](https://img.shields.io/badge/Resend-HTTPS_Email-000000?style=for-the-badge&logo=resend&logoColor=white)](https://resend.com)
 [![Langfuse](https://img.shields.io/badge/Langfuse-Observability-000000?style=for-the-badge&logo=langfuse&logoColor=white)](https://langfuse.com)
-[![Hugging Face Spaces](https://img.shields.io/badge/Hugging_Face-Spaces_Docker-FFD21E?style=for-the-badge&logo=huggingface&logoColor=black)](https://huggingface.co/spaces)
+[![Render](https://img.shields.io/badge/Render-Docker-46E3B7?style=for-the-badge&logo=render&logoColor=black)](https://render.com)
 
 ---
 
@@ -40,7 +40,7 @@ The telemetry backend utilizes an asynchronous, non-blocking pipeline spanning i
                                                           ▼
                            ┌─────────────────────────────────────────────────────────────┐
                            │          2. DYNAMIC TOOL DISCOVERY (Embedding Engine)       │
-                           │          Model: all-MiniLM-L6-v2 (Local, ~20ms latency)     │
+                           │          Model: MiniLM via authenticated inference API     │
                            │          • Filters registry by domain categories            │
                            │          • Cosine similarity ranking on tool descriptions   │
                            │          • Injects Top-3 Tools + Universal Action Tools     │
@@ -75,7 +75,7 @@ The telemetry backend utilizes an asynchronous, non-blocking pipeline spanning i
 
 ### Pipeline Lifecycle:
 1. **Routing & Intent Disambiguation:** Fast-path classifier (`openai/gpt-oss-20b`) categorizes the query into one of 6 pathways (`PATH_A` Live Data, `PATH_B` Methodology/RAG, `BOTH` Hybrid, `GREETING`, `COMMERCIAL_HANDOFF`, `OUT_OF_SCOPE`) and tags domain categories. When a user provides alert monitoring parameters (criteria + email), the router bypasses general retrieval and gates directly to `create_alert_subscription`.
-2. **Context-Aware Dynamic Schema Gating:** To prevent token bloat (saving >75% of prompt tokens), a local sentence-transformer (`all-MiniLM-L6-v2`) ranks tool schemas against the user prompt (enriched with conversational history) and exposes strictly the Top-3 relevant tools + universal actions.
+2. **Context-Aware Dynamic Schema Gating:** To prevent token bloat (saving >75% of prompt tokens), the authenticated MiniLM inference API ranks tool schemas against the user prompt (enriched with conversational history) and exposes strictly the Top-3 relevant tools + universal actions. The app caches tool vectors in memory and requests query vectors from the API.
 3. **Autonomous Execution Loop (Max 2 Rounds):** The synthesis engine (`openai/gpt-oss-120b`) generates JSON function call payloads and dispatches them against Supabase PostgREST RPC endpoints. For terminal tools (`create_alert_subscription`, `generate_data_export`, `generate_contact_buttons`, `suggest_actions`), the loop executes immediately in 1 turn, injecting an `_ACTION_DIRECTIVE` to deliver a clean confirmation without regenerating past tables.
 4. **Action Resolver Engine:** Decoupled in `services/action_resolver.py`, the system guarantees that interactive follow-up chips (`suggest_actions`) are always dispatched to the UI even if the LLM omits them in its generation.
 
@@ -288,9 +288,13 @@ Create a `.env` file in the project root with the following parameters:
 
 ```env
 # ── Core Server Configuration ──
-PORT=7860
+PORT=10000
 HOST=0.0.0.0
 ALLOWED_ORIGINS=*
+
+# ── Remote Embedding Inference API ──
+EMBEDDING_MODEL_API_KEY=your_embedding_service_RAG_API_KEY
+EMBEDDING_API_BASE_URL=https://johnalbarkaibrahim-sentimentscope.hf.space
 
 # ── Groq LPU Inference ──
 GROQ_API_KEY=gsk_your_groq_api_key_here
@@ -309,7 +313,7 @@ RESEND_API_KEY=re_your_resend_api_key_here
 RESEND_FROM_ADDRESS=Pulse AI <onboarding@resend.dev>
 
 # ── Alert Subscriptions Configuration ──
-ALERT_BASE_URL=https://johnalbarkaibrahim-sentimentscope.hf.space
+ALERT_BASE_URL=https://your-service.onrender.com
 INTERNAL_API_KEY=your_secure_internal_cron_key
 ALERT_COOLDOWN_HOURS=24
 MAX_SUBSCRIPTIONS_PER_EMAIL=5
@@ -343,21 +347,41 @@ CONTACT_WHATSAPP=1234567890
 uvicorn main:app --host 0.0.0.0 --port 7860 --reload
 ```
 
-Interactive Swagger documentation will be accessible at `http://localhost:7860/docs`.
+Interactive Swagger documentation will be accessible at `http://localhost:10000/docs`.
 
 ---
 
-## 8. Deployment & CI/CD Workflow
+## 8. Render Deployment & Scheduled Wake
 
-### Multi-Target Repository Architecture
-This project utilizes a dual-README CI/CD strategy to maintain rich GitHub documentation while strictly satisfying Hugging Face Space metadata requirements:
+Render deploys the repository using the root `Dockerfile`. The container listens on Render's injected `PORT` (with `10000` as the local fallback); do not hard-code a production port in the Render dashboard.
 
-1. **GitHub (`origin/main`):** Hosts the complete source code and this comprehensive, enterprise-grade `README.md`.
-2. **Hugging Face Spaces (`hf/main`):** Requires a concise YAML frontmatter header to initialize its Docker SDK container.
-3. **Automated CI/CD Workflow (`.github/workflows/sync_to_hf.yml`):**
-   - Triggers automatically upon push to `main` on GitHub.
-   - Replaces the Space root `README.md` with [`README_HF.md`](file:///c:/Users/user/Desktop/python_projects/AI_Engineering_And_Automation/WhatsApp%20Sentiment/whatsapp_sentiment_backend_HF/SentimentScope/README_HF.md) strictly during the deployment sync step.
-   - Pushes the build artifacts to Hugging Face Spaces without overwriting or dirtying the GitHub repository.
+The GitHub Actions workflow `.github/workflows/render-wake.yml` calls the configured health endpoint hourly. Add the repository Actions secret `RENDER_API_ENDPOINT` with the full URL, for example `https://your-service.onrender.com/health`. On Render's Free plan an hourly ping wakes a sleeping service but does not keep it continuously awake; Render may spin it down again after its inactivity window.
 
-> [!NOTE]
-> Never merge `hf/main` into your local `main` branch. All development and documentation updates occur on GitHub (`origin/main`), with automated downstream deployment to Hugging Face Spaces.
+The embedding service remains a separate authenticated service. Its base URL defaults to the current endpoint shown above and can be overridden with `EMBEDDING_API_BASE_URL`. Set the API key only in Render's environment and never in browser code or source control.
+
+### Render Environment Variables
+
+Set these in the Render service's **Environment** page. Required settings have no safe functional default; configure them before deploying.
+
+| Variable | Required | Purpose |
+|---|---|---|
+| `GROQ_API_KEY` | Yes | Groq routing, synthesis, and RAG chat. |
+| `SUPABASE_URL` | Yes | Supabase project URL. |
+| `SUPABASE_KEY` | Yes | Supabase application key used by the app and ingestion. |
+| `EMBEDDING_MODEL_API_KEY` | Yes | Bearer key for the embedding service; use the service's `RAG_API_KEY` value. |
+| `INTERNAL_API_KEY` | Yes for internal worker endpoints | Protects internal worker routes. |
+| `ALERT_BASE_URL` | Recommended | Public Render service URL used for alert/confirmation links. |
+| `SUPABASE_SERVICE_ROLE_KEY` | Recommended for workers | Privileged key for background subscription updates; otherwise falls back to `SUPABASE_KEY`. |
+| `RESEND_API_KEY` | Needed for Resend email | Primary alert email provider. |
+| `APP_WRITE_PROJECT_ID`, `APP_WRITE_API_ENDPOINT`, `APP_WRITE_API_KEY`, `APP_WRITE_BUCKET_ID` | Needed for report exports | Appwrite storage configuration. |
+| `MAPBOX_ACCESS_TOKEN` | Needed for geocoding | Mapbox geocoding access. |
+| `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_HOST` | Optional | Observability; `LANGFUSE_HOST` defaults to `https://cloud.langfuse.com`. |
+| `GROQ_ROUTE_MODEL`, `GROQ_FALLBACK_ROUTE_MODEL`, `GROQ_SYNTHESIS_MODEL`, `GROQ_FALLBACK_SYNTHESIS_MODEL` | Optional | Override model defaults in `config.py`. |
+| `EMBEDDING_API_BASE_URL` | Optional | Embedding API root; defaults to the endpoint above. |
+| `EMAIL_SMTP_HOST`, `EMAIL_SMTP_PORT`, `EMAIL_FROM_ADDRESS`, `EMAIL_SMTP_PASSWORD` | Optional SMTP fallback | Configure only when using SMTP instead of Resend. |
+| `RESEND_FROM_ADDRESS` | Optional | Resend sender address. |
+| `CONTACT_EMAIL`, `CONTACT_WHATSAPP` | Optional | Contact actions shown to users. |
+| `MARKET_CACHE_TTL_SECONDS`, `GEOCODE_COUNTRY_FILTER` | Optional | Market registry refresh interval and geocoding country filter. |
+| `ALERT_COOLDOWN_HOURS`, `MAX_SUBSCRIPTIONS_PER_EMAIL`, `CONFIRMATION_EXPIRY_HOURS` | Optional | Alert behavior limits. |
+
+Render supplies `PORT` and `RENDER_EXTERNAL_URL`; do not add them as secrets. The wake workflow's `RENDER_API_ENDPOINT` is a **GitHub Actions repository secret**, not an application environment variable. `RAG_API_KEY` is accepted as a compatibility fallback, but use `EMBEDDING_MODEL_API_KEY` for the Render app.
