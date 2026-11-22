@@ -74,6 +74,7 @@ The telemetry backend utilizes an asynchronous, non-blocking pipeline spanning i
 ```
 
 ### Pipeline Lifecycle:
+
 1. **Routing & Intent Disambiguation:** Fast-path classifier (`openai/gpt-oss-20b`) categorizes the query into one of 6 pathways (`PATH_A` Live Data, `PATH_B` Methodology/RAG, `BOTH` Hybrid, `GREETING`, `COMMERCIAL_HANDOFF`, `OUT_OF_SCOPE`) and tags domain categories. When a user provides alert monitoring parameters (criteria + email), the router bypasses general retrieval and gates directly to `create_alert_subscription`.
 2. **Context-Aware Dynamic Schema Gating:** To prevent token bloat (saving >75% of prompt tokens), the authenticated MiniLM inference API ranks tool schemas against the user prompt (enriched with conversational history) and exposes strictly the Top-3 relevant tools + universal actions. The app caches tool vectors in memory and requests query vectors from the API.
 3. **Autonomous Execution Loop (Max 2 Rounds):** The synthesis engine (`openai/gpt-oss-120b`) generates JSON function call payloads and dispatches them against Supabase PostgREST RPC endpoints. For terminal tools (`create_alert_subscription`, `generate_data_export`, `generate_contact_buttons`, `suggest_actions`), the loop executes immediately in 1 turn, injecting an `_ACTION_DIRECTIVE` to deliver a clean confirmation without regenerating past tables.
@@ -85,31 +86,31 @@ The telemetry backend utilizes an asynchronous, non-blocking pipeline spanning i
 
 The agent has direct access to specialized tools mapping to PostgreSQL PL/pgSQL stored procedures, geospatial calculations, background file exporters, and subscription provisioning:
 
-| Category | Tool Name | Database / Execution Target | Technical Function & Capabilities |
-|---|---|---|---|
-| **Market & KPIs** | `get_real_estate_kpis` | `public.get_real_estate_kpis` | Aggregates portfolio KPIs (active properties, 7d delta, 25%+ price surge count, scrape health). |
-| **Market & KPIs** | `get_market_averages` | `public.get_market_averages` | Calculates nightly rates and 7-day trailing baseline averages using SQL window functions. |
-| **Market & KPIs** | `get_market_snapshot` | `public.get_market_snapshot` | Single-day comprehensive summary: active inventory, min/max rates, and occupancy rate %. |
-| **Market & KPIs** | `get_market_trend` | `public.get_market_trend` | Multi-day historical rate trajectory (up to 90 days) across tracked market regions. |
-| **Market & KPIs** | `get_market_rate_changes` | `public.get_market_rate_changes` | Counts properties with ANY nightly rate increase or decrease over lookback window (not just spikes). |
-| **Market & KPIs** | `get_tracked_markets` | `public.get_tracked_markets` | Returns platform coverage, listing volumes, and operational regions in the database. |
-| **Market & KPIs** | `get_recently_changed_tracking` | `public.get_recently_changed_tracking` | Audit log of listings newly activated or paused in the scraping registry. |
-| **Anomalies** | `get_spike_alerts` | `public.get_spike_alerts` | Scans for sudden rate spikes exceeding configurable threshold (default 25% over 7d baseline). |
-| **Anomalies** | `get_rate_anomaly_report` | `public.get_rate_anomaly_report` | Deep pricing anomaly investigation: lists previous rates, baseline delta, and deviation %. |
-| **Anomalies** | `get_most_volatile_properties` | `public.get_most_volatile_properties` | Ranks properties with the highest dynamic pricing frequency and variance over lookback window. |
-| **Listings & Rates** | `get_property_snapshot` | `public.get_property_snapshot` | Single-listing telemetry: bedrooms, coordinates, current rate, 7d baseline, and availability. |
-| **Listings & Rates** | `get_property_detail` | `public.get_property_detail` | Comprehensive listing metadata, room configurations, amenities, host details, and current pricing. |
-| **Listings & Rates** | `get_property_rate_changes` | `public.get_property_rate_changes` | Chronological price revision log tracking exact host rate adjustments over time. |
-| **Listings & Rates** | `compare_properties` | `public.compare_properties` | Multi-property side-by-side comparison across pricing, occupancy, and bedroom configurations. |
-| **Listings & Rates** | `search_properties` | `public.search_properties` | Multi-parameter search filtered by market, bedroom count, platform, availability, and search terms. |
-| **Listings & Rates** | `get_availability_rate` | `public.get_availability_rate` | Computes calendar booking ratios, vacancy percentage, and active inventory metrics. |
-| **Geospatial** | `geocode_address` | *Mapbox Geocoding Worker* | Translates natural language addresses/landmarks into decimal latitude/longitude coordinates. |
-| **Geospatial** | `get_nearby_properties` | `public.get_nearby_properties` | Executes Haversine radius queries on geographic coordinates to find nearest listings. |
-| **Geospatial** | `get_distance_km` | `public.get_distance_km` | PostGIS / mathematical straight-line distance computation between two property UUIDs. |
-| **Universal Actions** | `generate_data_export` | *Appwrite Storage Worker* | Compiles structured real estate analysis into downloadable Markdown (`.md`) or CSV reports. |
-| **Universal Actions** | `suggest_actions` | *SSE UI Protocol* | Dispatches native interactive action chips/buttons to guide user follow-ups and next steps. |
-| **Universal Actions** | `generate_contact_buttons` | *Local Worker* | Generates interactive Email and WhatsApp contact buttons for bespoke engineering inquiries. |
-| **Alerts & Monitor** | `create_alert_subscription` | *Alert Service Worker* | Provisions double opt-in subscriptions for market anomalies, price thresholds, availability shifts, or scheduled digests. |
+| Category              | Tool Name                       | Database / Execution Target            | Technical Function & Capabilities                                                                                         |
+| --------------------- | ------------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| **Market & KPIs**     | `get_real_estate_kpis`          | `public.get_real_estate_kpis`          | Aggregates portfolio KPIs (active properties, 7d delta, 25%+ price surge count, scrape health).                           |
+| **Market & KPIs**     | `get_market_averages`           | `public.get_market_averages`           | Calculates nightly rates and 7-day trailing baseline averages using SQL window functions.                                 |
+| **Market & KPIs**     | `get_market_snapshot`           | `public.get_market_snapshot`           | Single-day comprehensive summary: active inventory, min/max rates, and occupancy rate %.                                  |
+| **Market & KPIs**     | `get_market_trend`              | `public.get_market_trend`              | Multi-day historical rate trajectory (up to 90 days) across tracked market regions.                                       |
+| **Market & KPIs**     | `get_market_rate_changes`       | `public.get_market_rate_changes`       | Counts properties with ANY nightly rate increase or decrease over lookback window (not just spikes).                      |
+| **Market & KPIs**     | `get_tracked_markets`           | `public.get_tracked_markets`           | Returns platform coverage, listing volumes, and operational regions in the database.                                      |
+| **Market & KPIs**     | `get_recently_changed_tracking` | `public.get_recently_changed_tracking` | Audit log of listings newly activated or paused in the scraping registry.                                                 |
+| **Anomalies**         | `get_spike_alerts`              | `public.get_spike_alerts`              | Scans for sudden rate spikes exceeding configurable threshold (default 25% over 7d baseline).                             |
+| **Anomalies**         | `get_rate_anomaly_report`       | `public.get_rate_anomaly_report`       | Deep pricing anomaly investigation: lists previous rates, baseline delta, and deviation %.                                |
+| **Anomalies**         | `get_most_volatile_properties`  | `public.get_most_volatile_properties`  | Ranks properties with the highest dynamic pricing frequency and variance over lookback window.                            |
+| **Listings & Rates**  | `get_property_snapshot`         | `public.get_property_snapshot`         | Single-listing telemetry: bedrooms, coordinates, current rate, 7d baseline, and availability.                             |
+| **Listings & Rates**  | `get_property_detail`           | `public.get_property_detail`           | Comprehensive listing metadata, room configurations, amenities, host details, and current pricing.                        |
+| **Listings & Rates**  | `get_property_rate_changes`     | `public.get_property_rate_changes`     | Chronological price revision log tracking exact host rate adjustments over time.                                          |
+| **Listings & Rates**  | `compare_properties`            | `public.compare_properties`            | Multi-property side-by-side comparison across pricing, occupancy, and bedroom configurations.                             |
+| **Listings & Rates**  | `search_properties`             | `public.search_properties`             | Multi-parameter search filtered by market, bedroom count, platform, availability, and search terms.                       |
+| **Listings & Rates**  | `get_availability_rate`         | `public.get_availability_rate`         | Computes calendar booking ratios, vacancy percentage, and active inventory metrics.                                       |
+| **Geospatial**        | `geocode_address`               | _Mapbox Geocoding Worker_              | Translates natural language addresses/landmarks into decimal latitude/longitude coordinates.                              |
+| **Geospatial**        | `get_nearby_properties`         | `public.get_nearby_properties`         | Executes Haversine radius queries on geographic coordinates to find nearest listings.                                     |
+| **Geospatial**        | `get_distance_km`               | `public.get_distance_km`               | PostGIS / mathematical straight-line distance computation between two property UUIDs.                                     |
+| **Universal Actions** | `generate_data_export`          | _Appwrite Storage Worker_              | Compiles structured real estate analysis into downloadable Markdown (`.md`) or CSV reports.                               |
+| **Universal Actions** | `suggest_actions`               | _SSE UI Protocol_                      | Dispatches native interactive action chips/buttons to guide user follow-ups and next steps.                               |
+| **Universal Actions** | `generate_contact_buttons`      | _Local Worker_                         | Generates interactive Email and WhatsApp contact buttons for bespoke engineering inquiries.                               |
+| **Alerts & Monitor**  | `create_alert_subscription`     | _Alert Service Worker_                 | Provisions double opt-in subscriptions for market anomalies, price thresholds, availability shifts, or scheduled digests. |
 
 ---
 
@@ -158,6 +159,7 @@ Pulse AI features an autonomous alert monitoring and notification engine that mo
 ```
 
 ### Supported Criteria Types (10 Monitors)
+
 - `spike`: Rate surges exceeding configurable % threshold over 7-day baseline.
 - `rate_change`: Any nightly rate adjustment (increases or decreases) in target market.
 - `price_threshold`: Nightly rate crossing above or below a specific numerical target.
@@ -170,7 +172,9 @@ Pulse AI features an autonomous alert monitoring and notification engine that mo
 - `digest`: Scheduled daily or weekly market intelligence summary.
 
 ### Dual-Transport Email Dispatch Subsystem
-Cloud container environments (such as Hugging Face Spaces, AWS, and GCP) frequently block outbound TCP traffic on traditional SMTP ports (`587` and `465`). To guarantee 100% email deliverability:
+
+Cloud container environments may block outbound TCP traffic on traditional SMTP ports (`587` and `465`). To improve email deliverability:
+
 1. **Primary Transport — Resend REST API:** Operates strictly over **HTTPS port 443**, bypassing all firewall restrictions.
 2. **Fallback Transport — SMTP:** Standard TLS/SSL dispatch for environments with open SMTP ports.
 
@@ -183,7 +187,7 @@ Every request and worker job passing through `joule-dynamics-server` is instrume
 ```
 [Trace: chat-session-001]
  ├── [Span: router-classification]      Model: openai/gpt-oss-20b  Tokens: 210  Latency: 148ms
- ├── [Span: dynamic-tool-discovery]    Model: all-MiniLM-L6-v2    Ranked: 19   Latency: 22ms
+ ├── [Span: dynamic-tool-discovery]    Model: minilm-384-v1 API    Ranked: 19   Latency: remote
  ├── [Generation: agent-round-1]       Model: openai/gpt-oss-120b Tokens: 480  Latency: 610ms
  │    └── [Tool: get_market_snapshot]  Status: success            Rows: 1      Latency: 45ms
  └── [Generation: agent-synthesis]     Model: openai/gpt-oss-120b Tokens: 320  Latency: 410ms
@@ -200,8 +204,10 @@ Every request and worker job passing through `joule-dynamics-server` is instrume
 ### Chat Endpoints
 
 #### 1. Streaming Chat: `POST /api/v1/real-estate/chat/stream`
+
 - **Headers:** `Content-Type: application/json`, `Accept: text/event-stream`
 - **Request Body:**
+
 ```json
 {
   "message": "What is the average nightly rate in Miami for 2-bedroom listings?",
@@ -213,15 +219,18 @@ Every request and worker job passing through `joule-dynamics-server` is instrume
 ```
 
 ##### Event Stream Chunks:
+
 - `event: status` -> `{"classification": "PATH_A"}`
 - `event: tool_call` -> `{"tool": "get_market_averages", "args": {"market_param": "Miami"}}`
 - `event: token` -> `{"text": "In Miami, the average rate..."}`
 - `event: done` -> Final payload including `reply`, `tools_called`, and `suggested_actions`.
 
 #### 2. Non-Streaming Chat: `POST /api/v1/real-estate/chat`
+
 Returns complete JSON payload for non-streaming consumers.
 
 #### 3. Starter Suggestions: `GET /api/v1/real-estate/chat/starters`
+
 Returns curated prompt starter buttons tailored to current market conditions.
 
 ---
@@ -229,27 +238,31 @@ Returns curated prompt starter buttons tailored to current market conditions.
 ### Alert & Subscription Endpoints
 
 #### 1. Confirm Subscription: `GET /api/v1/alerts/confirm?token={token}`
+
 Activates a pending subscription when clicked by the user from their confirmation email. Returns styled HTML confirmation and dispatches the welcome preview email.
 
 #### 2. Unsubscribe: `GET /api/v1/alerts/unsubscribe?token={token}`
+
 Immediately cancels an active subscription.
 
 ---
 
 ### Internal Worker & Cron Endpoints (Secured)
+
 All internal endpoints require header: `X-Internal-Key: <INTERNAL_API_KEY>`.
 
-| Method | Endpoint | Description |
-|---|---|---|
-| `POST` | `/api/v1/internal/evaluate-alerts` | Evaluates active subscriptions against current database telemetry. |
-| `POST` | `/api/v1/internal/send-digests` | Compiles and dispatches pending daily/weekly market digests. |
-| `POST` | `/api/v1/internal/cleanup-alerts` | Deletes unconfirmed subscriptions older than 48 hours. |
+| Method | Endpoint                           | Description                                                          |
+| ------ | ---------------------------------- | -------------------------------------------------------------------- |
+| `POST` | `/api/v1/internal/evaluate-alerts` | Evaluates active subscriptions against current database telemetry.   |
+| `POST` | `/api/v1/internal/send-digests`    | Compiles and dispatches pending daily/weekly market digests.         |
+| `POST` | `/api/v1/internal/cleanup-alerts`  | Deletes unconfirmed subscriptions older than 48 hours.               |
 | `POST` | `/api/v1/internal/run-all-workers` | Master trigger executing evaluate, digest, and cleanup sequentially. |
-| `GET` | `/api/v1/internal/diagnose-smtp` | Network connectivity probe for Resend HTTPS and SMTP port status. |
+| `GET`  | `/api/v1/internal/diagnose-smtp`   | Network connectivity probe for Resend HTTPS and SMTP port status.    |
 
 ---
 
 ### System & Health Endpoints
+
 - `GET /health`: Liveness probe for Docker / load balancers.
 - `GET /api/v1/health`: Versioned health status check.
 - `POST /api/v1/rag/chat`: Amara Home & Kitchen customer support RAG chat.
@@ -259,10 +272,12 @@ All internal endpoints require header: `X-Internal-Key: <INTERNAL_API_KEY>`.
 ## 7. Local Development & Environment Setup
 
 ### 1. Prerequisites
+
 - Python 3.10+
 - Git & Virtualenv
 
 ### 2. Installation
+
 ```bash
 # Clone repository
 git clone https://github.com/JohnJodinho/joule-dynamics-server.git
@@ -284,6 +299,7 @@ pip install -r requirements.txt
 ```
 
 ### 3. Environment Configuration (`.env`)
+
 Create a `.env` file in the project root with the following parameters:
 
 ```env
@@ -343,8 +359,9 @@ CONTACT_WHATSAPP=1234567890
 ```
 
 ### 4. Run Development Server
+
 ```bash
-uvicorn main:app --host 0.0.0.0 --port 7860 --reload
+uvicorn main:app --host 0.0.0.0 --port 10000 --reload
 ```
 
 Interactive Swagger documentation will be accessible at `http://localhost:10000/docs`.
@@ -355,33 +372,50 @@ Interactive Swagger documentation will be accessible at `http://localhost:10000/
 
 Render deploys the repository using the root `Dockerfile`. The container listens on Render's injected `PORT` (with `10000` as the local fallback); do not hard-code a production port in the Render dashboard.
 
-The GitHub Actions workflow `.github/workflows/render-wake.yml` calls the configured health endpoint hourly. Add the repository Actions secret `RENDER_API_ENDPOINT` with the full URL, for example `https://your-service.onrender.com/health`. On Render's Free plan an hourly ping wakes a sleeping service but does not keep it continuously awake; Render may spin it down again after its inactivity window.
+The GitHub Actions workflow `.github/workflows/render-wake.yml` calls the configured health endpoint hourly. Add the repository Actions secret `RENDER_API_ENDPOINT` with the full URL, for example `https://your-service.onrender.com/health`. No Render API token is needed because the action makes a public health request. On Render's Free plan an hourly ping wakes a sleeping service but does not keep it continuously awake; Render may spin it down again after its inactivity window.
 
 The embedding service remains a separate authenticated service. Its base URL defaults to the current endpoint shown above and can be overridden with `EMBEDDING_API_BASE_URL`. Set the API key only in Render's environment and never in browser code or source control.
 
-### Render Environment Variables
+### Render Environment Variables and Secrets
 
-Set these in the Render service's **Environment** page. Required settings have no safe functional default; configure them before deploying.
+Set applicable values in the Render service's **Environment** page. Keep secret values out of the repository. The wake workflow uses one separate GitHub Actions secret.
 
-| Variable | Required | Purpose |
-|---|---|---|
-| `GROQ_API_KEY` | Yes | Groq routing, synthesis, and RAG chat. |
-| `SUPABASE_URL` | Yes | Supabase project URL. |
-| `SUPABASE_KEY` | Yes | Supabase application key used by the app and ingestion. |
-| `EMBEDDING_MODEL_API_KEY` | Yes | Bearer key for the embedding service; use the service's `RAG_API_KEY` value. |
-| `INTERNAL_API_KEY` | Yes for internal worker endpoints | Protects internal worker routes. |
-| `ALERT_BASE_URL` | Recommended | Public Render service URL used for alert/confirmation links. |
-| `SUPABASE_SERVICE_ROLE_KEY` | Recommended for workers | Privileged key for background subscription updates; otherwise falls back to `SUPABASE_KEY`. |
-| `RESEND_API_KEY` | Needed for Resend email | Primary alert email provider. |
-| `APP_WRITE_PROJECT_ID`, `APP_WRITE_API_ENDPOINT`, `APP_WRITE_API_KEY`, `APP_WRITE_BUCKET_ID` | Needed for report exports | Appwrite storage configuration. |
-| `MAPBOX_ACCESS_TOKEN` | Needed for geocoding | Mapbox geocoding access. |
-| `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_HOST` | Optional | Observability; `LANGFUSE_HOST` defaults to `https://cloud.langfuse.com`. |
-| `GROQ_ROUTE_MODEL`, `GROQ_FALLBACK_ROUTE_MODEL`, `GROQ_SYNTHESIS_MODEL`, `GROQ_FALLBACK_SYNTHESIS_MODEL` | Optional | Override model defaults in `config.py`. |
-| `EMBEDDING_API_BASE_URL` | Optional | Embedding API root; defaults to the endpoint above. |
-| `EMAIL_SMTP_HOST`, `EMAIL_SMTP_PORT`, `EMAIL_FROM_ADDRESS`, `EMAIL_SMTP_PASSWORD` | Optional SMTP fallback | Configure only when using SMTP instead of Resend. |
-| `RESEND_FROM_ADDRESS` | Optional | Resend sender address. |
-| `CONTACT_EMAIL`, `CONTACT_WHATSAPP` | Optional | Contact actions shown to users. |
-| `MARKET_CACHE_TTL_SECONDS`, `GEOCODE_COUNTRY_FILTER` | Optional | Market registry refresh interval and geocoding country filter. |
-| `ALERT_COOLDOWN_HOURS`, `MAX_SUBSCRIPTIONS_PER_EMAIL`, `CONFIRMATION_EXPIRY_HOURS` | Optional | Alert behavior limits. |
+| Variable / secret                             | Required                               | Purpose / source                                                                                                                                          |
+| --------------------------------------------- | -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GROQ_API_KEY`                                | Yes                                    | Secret for Groq routing, synthesis, and RAG chat.                                                                                                         |
+| `SUPABASE_URL`                                | Yes                                    | Supabase project URL.                                                                                                                                     |
+| `SUPABASE_KEY`                                | Yes                                    | Supabase app key used for database access and startup ingestion.                                                                                          |
+| `SUPABASE_SERVICE_ROLE_KEY`                   | Recommended                            | Secret for privileged alert workers; falls back to `SUPABASE_KEY` if unset.                                                                               |
+| `EMBEDDING_MODEL_API_KEY`                     | Yes                                    | Secret: copy the embedding service's `RAG_API_KEY` value. `RAG_API_KEY` is accepted as a compatibility fallback, but use the explicit variable in Render. |
+| `EMBEDDING_API_BASE_URL`                      | Optional                               | Embedding API base URL; defaults to `https://johnalbarkaibrahim-sentimentscope.hf.space`.                                                                 |
+| `INTERNAL_API_KEY`                            | Required for internal worker endpoints | Secret used by `X-Internal-Key` authorization.                                                                                                            |
+| `ALERT_BASE_URL`                              | Recommended                            | Public Render URL used to construct alert and confirmation links; defaults to Render's `RENDER_EXTERNAL_URL` when present.                                |
+| `CONFIRMATION_BASE_URL`                       | Optional legacy alias                  | Used only when `ALERT_BASE_URL` and Render's `RENDER_EXTERNAL_URL` are unset.                                                                             |
+| `RESEND_API_KEY`                              | Optional if SMTP is configured         | Secret for the primary alert email provider.                                                                                                              |
+| `RESEND_FROM_ADDRESS`                         | Optional                               | Resend sender identity; defaults to `Pulse AI <onboarding@resend.dev>`.                                                                                   |
+| `EMAIL_SMTP_PASSWORD`                         | Optional if Resend is configured       | SMTP app password for fallback email delivery.                                                                                                            |
+| `EMAIL_SMTP_HOST`                             | Optional                               | SMTP host; defaults to `smtp.gmail.com`.                                                                                                                  |
+| `EMAIL_SMTP_PORT`                             | Optional                               | SMTP port; defaults to `587`.                                                                                                                             |
+| `EMAIL_FROM_ADDRESS`                          | Optional                               | SMTP sender address; has a default in `config.py`.                                                                                                        |
+| `APP_WRITE_PROJECT_ID`                        | Needed for report exports              | Appwrite project identifier.                                                                                                                              |
+| `APP_WRITE_API_ENDPOINT`                      | Needed for report exports              | Appwrite API endpoint.                                                                                                                                    |
+| `APP_WRITE_API_KEY`                           | Needed for report exports              | Secret for Appwrite API access.                                                                                                                           |
+| `APP_WRITE_BUCKET_ID`                         | Needed for report exports              | Appwrite export bucket identifier.                                                                                                                        |
+| `MAPBOX_ACCESS_TOKEN`                         | Needed for geocoding                   | Secret token for Mapbox geocoding.                                                                                                                        |
+| `LANGFUSE_PUBLIC_KEY`                         | Optional                               | Langfuse observability public key.                                                                                                                        |
+| `LANGFUSE_SECRET_KEY`                         | Optional                               | Secret Langfuse observability key.                                                                                                                        |
+| `LANGFUSE_HOST`                               | Optional                               | Langfuse host; defaults to `https://cloud.langfuse.com`.                                                                                                  |
+| `GROQ_ROUTE_MODEL`                            | Optional                               | Override routing model; see `config.py` for default.                                                                                                      |
+| `GROQ_FALLBACK_ROUTE_MODEL`                   | Optional                               | Override fallback routing model.                                                                                                                          |
+| `GROQ_SYNTHESIS_MODEL`                        | Optional                               | Override synthesis model.                                                                                                                                 |
+| `GROQ_FALLBACK_SYNTHESIS_MODEL`               | Optional                               | Override fallback synthesis model.                                                                                                                        |
+| `MARKET_CACHE_TTL_SECONDS`                    | Optional                               | Market registry refresh interval in seconds; defaults to `300`.                                                                                           |
+| `GEOCODE_COUNTRY_FILTER`                      | Optional                               | ISO country code filter for Mapbox geocoding.                                                                                                             |
+| `ALERT_COOLDOWN_HOURS`                        | Optional                               | Alert cooldown in hours; defaults to `24`.                                                                                                                |
+| `MAX_SUBSCRIPTIONS_PER_EMAIL`                 | Optional                               | Subscription cap per address; defaults to `5`.                                                                                                            |
+| `CONFIRMATION_EXPIRY_HOURS`                   | Optional                               | Pending confirmation lifetime; defaults to `48`.                                                                                                          |
+| `CONTACT_EMAIL`                               | Optional                               | Contact action email address.                                                                                                                             |
+| `CONTACT_WHATSAPP`                            | Optional                               | Contact action WhatsApp number.                                                                                                                           |
+| `RENDER_API_ENDPOINT` (GitHub Actions secret) | Yes for scheduled wake                 | Full public health URL, e.g. `https://your-service.onrender.com/health`; configure under repository **Settings → Secrets and variables → Actions**.       |
 
-Render supplies `PORT` and `RENDER_EXTERNAL_URL`; do not add them as secrets. The wake workflow's `RENDER_API_ENDPOINT` is a **GitHub Actions repository secret**, not an application environment variable. `RAG_API_KEY` is accepted as a compatibility fallback, but use `EMBEDDING_MODEL_API_KEY` for the Render app.
+Render supplies `PORT` and `RENDER_EXTERNAL_URL` at runtime; do not hard-code them. `HOST` and `ALLOWED_ORIGINS` are shown in some local templates but are not currently read by this application. The `RAG_API_KEY` itself belongs only in the embedding service's secret configuration; copy its value to Render as `EMBEDDING_MODEL_API_KEY`.

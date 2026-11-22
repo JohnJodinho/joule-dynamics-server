@@ -1,5 +1,7 @@
 FROM python:3.11-slim
 
+RUN useradd --create-home appuser
+
 ENV PYTHONPATH=/app \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
@@ -7,11 +9,12 @@ ENV PYTHONPATH=/app \
 WORKDIR /app
 
 # Install Python dependencies
-COPY --chown=user requirements.txt .
+COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
 
-COPY . .
+COPY --chown=appuser:appuser . .
+USER appuser
 
 EXPOSE 10000
 

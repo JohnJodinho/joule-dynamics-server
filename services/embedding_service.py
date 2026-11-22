@@ -29,7 +29,8 @@ def _request(method, url: str, **kwargs) -> requests.Response:
 
         retry_after = response.headers.get("Retry-After")
         try:
-            delay = min(float(retry_after), 30.0) if retry_after else 0.5 * (2 ** attempt) + random.uniform(0, 0.25)
+            delay = min(float(retry_after), 30.0) if retry_after else 0.5 * \
+                (2 ** attempt) + random.uniform(0, 0.25)
         except ValueError:
             delay = 0.5 * (2 ** attempt) + random.uniform(0, 0.25)
         time.sleep(delay)
@@ -73,7 +74,7 @@ def embed_texts(
     vectors = []
 
     for start in range(0, len(texts), batch_limit):
-        batch = texts[start : start + batch_limit]
+        batch = texts[start: start + batch_limit]
         response = _request(
             _session.post,
             f"{EMBEDDING_API_BASE_URL}/v1/embeddings",
@@ -86,14 +87,18 @@ def embed_texts(
         )
         result = response.json()
         if result.get("model") != MODEL_ALIAS or result.get("dimensions") != dimensions:
-            raise RuntimeError("Embedding API returned an unexpected model or dimension")
+            raise RuntimeError(
+                "Embedding API returned an unexpected model or dimension")
 
-        items = sorted(result.get("data", []), key=lambda item: item.get("index", -1))
+        items = sorted(result.get("data", []),
+                       key=lambda item: item.get("index", -1))
         if len(items) != len(batch) or [item.get("index") for item in items] != list(range(len(batch))):
-            raise RuntimeError("Embedding response count or ordering did not match request")
+            raise RuntimeError(
+                "Embedding response count or ordering did not match request")
         batch_vectors = [item.get("embedding", []) for item in items]
         if any(len(vector) != dimensions for vector in batch_vectors):
-            raise RuntimeError("Embedding API returned a vector with an unexpected dimension")
+            raise RuntimeError(
+                "Embedding API returned a vector with an unexpected dimension")
         vectors.extend(batch_vectors)
 
     return np.asarray(vectors, dtype=np.float32)

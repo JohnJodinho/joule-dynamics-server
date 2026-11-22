@@ -1,7 +1,7 @@
 """
 unified_ingest.py
 ─────────────────
-Idempotent synchronization and seeding of local numpy embeddings and Supabase knowledge bases.
+Idempotent synchronization of methodology documents and remote Supabase embeddings.
 """
 
 import json
@@ -18,10 +18,12 @@ logger = setup_logger(__name__)
 def _fetch_remote_kb(supabase: Client) -> dict:
     """Fetches existing records from Supabase re_knowledge_base indexed by section title."""
     try:
-        remote_res = supabase.table("re_knowledge_base").select("id, section_title, chunk_content").execute()
+        remote_res = supabase.table("re_knowledge_base").select(
+            "id, section_title, chunk_content").execute()
         return {row["section_title"]: row for row in (remote_res.data or [])}
     except Exception as e:
-        logger.error(f"Failed to fetch existing records from Supabase re_knowledge_base: {e}")
+        logger.error(
+            f"Failed to fetch existing records from Supabase re_knowledge_base: {e}")
         return {}
 
 
@@ -51,7 +53,8 @@ def _update_chunk(supabase: Client, title: str, content: str, vector: list[float
         "embedding": vector,
     }
     try:
-        supabase.table("re_knowledge_base").update(payload).eq("section_title", title).execute()
+        supabase.table("re_knowledge_base").update(
+            payload).eq("section_title", title).execute()
         return True
     except Exception as e:
         logger.error(f"Failed to update {title}: {e}")
@@ -63,9 +66,11 @@ def _cleanup_remote_orphans(supabase: Client, remote_data: dict, local_titles: s
     deleted_count = 0
     for remote_title, remote_row in remote_data.items():
         if remote_title not in local_titles:
-            logger.info(f"Deleting deprecated chunk from Supabase: {remote_title}")
+            logger.info(
+                f"Deleting deprecated chunk from Supabase: {remote_title}")
             try:
-                supabase.table("re_knowledge_base").delete().eq("id", remote_row["id"]).execute()
+                supabase.table("re_knowledge_base").delete().eq(
+                    "id", remote_row["id"]).execute()
                 deleted_count += 1
             except Exception as e:
                 logger.error(f"Failed to delete orphan {remote_title}: {e}")
@@ -105,13 +110,16 @@ def reconcile_real_estate_kb(supabase: Client, methodology_docs: list) -> dict:
             content = doc["chunk_content"]
             vector_list = vector.tolist()
             if action == "added":
-                succeeded = _insert_chunk(supabase, title, content, vector_list)
+                succeeded = _insert_chunk(
+                    supabase, title, content, vector_list)
             else:
-                succeeded = _update_chunk(supabase, title, content, vector_list)
+                succeeded = _update_chunk(
+                    supabase, title, content, vector_list)
             if succeeded:
                 stats[action] += 1
 
-    stats["deleted"] = _cleanup_remote_orphans(supabase, remote_data, local_titles)
+    stats["deleted"] = _cleanup_remote_orphans(
+        supabase, remote_data, local_titles)
     logger.info(f"Reconciliation complete: {stats}")
     return stats
 

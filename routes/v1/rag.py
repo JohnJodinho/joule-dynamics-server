@@ -78,7 +78,8 @@ def _ask_groq(question: str, context: str, model: str = "llama-3.3-70b-versatile
     resp = client.chat.completions.create(
         model=model,
         messages=[
-            {"role": "system", "content": SYSTEM_PROMPT.format(context=context)},
+            {"role": "system", "content": SYSTEM_PROMPT.format(
+                context=context)},
             {"role": "user", "content": question},
         ],
         temperature=0.2,
@@ -104,19 +105,24 @@ def rag_chat(req: RagChatRequest):
         logger.error(f"Embedding service failed for RAG chat: {exc}")
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            content={"error": {"code": "EMBEDDING_SERVICE_UNAVAILABLE", "message": "The search service is temporarily unavailable.", "retryable": True}},
+            content={"error": {"code": "EMBEDDING_SERVICE_UNAVAILABLE",
+                               "message": "The search service is temporarily unavailable.", "retryable": True}},
         )
     context = "\n".join(context_chunks)
     try:
-        answer = _ask_groq(req.question, context, model="llama-3.3-70b-versatile")
+        answer = _ask_groq(req.question, context,
+                           model="llama-3.3-70b-versatile")
     except Exception as primary_err:
-        logger.warning(f"Primary model failed for RAG chat: {primary_err}. Falling back.")
+        logger.warning(
+            f"Primary model failed for RAG chat: {primary_err}. Falling back.")
         try:
-            answer = _ask_groq(req.question, context, model="llama-3.1-8b-instant")
+            answer = _ask_groq(req.question, context,
+                               model="llama-3.1-8b-instant")
         except Exception as fallback_err:
             logger.error(f"Fallback model also failed: {fallback_err}")
             return JSONResponse(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                content={"error": {"code": "UPSTREAM_UNAVAILABLE", "message": "The AI service is temporarily unavailable.", "retryable": True}},
+                content={"error": {"code": "UPSTREAM_UNAVAILABLE",
+                                   "message": "The AI service is temporarily unavailable.", "retryable": True}},
             )
     return RagChatResponse(answer=answer)

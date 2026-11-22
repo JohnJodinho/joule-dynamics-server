@@ -18,7 +18,8 @@ GROQ_FALLBACK_ROUTE_MODEL = os.environ.get(
     "GROQ_FALLBACK_ROUTE_MODEL", "groq/compound-mini"
 )
 
-GROQ_SYNTHESIS_MODEL = os.environ.get("GROQ_SYNTHESIS_MODEL", "openai/gpt-oss-120b")
+GROQ_SYNTHESIS_MODEL = os.environ.get(
+    "GROQ_SYNTHESIS_MODEL", "openai/gpt-oss-120b")
 GROQ_FALLBACK_SYNTHESIS_MODEL = os.environ.get(
     "GROQ_FALLBACK_SYNTHESIS_MODEL", "qwen/qwen3.6-27b"
 )
@@ -42,12 +43,14 @@ MAPBOX_ACCESS_TOKEN = os.environ.get("MAPBOX_ACCESS_TOKEN", "")
 CONTACT_EMAIL = os.environ.get("CONTACT_EMAIL", "hello@example.com")
 CONTACT_WHATSAPP = os.environ.get("CONTACT_WHATSAPP", "1234567890")
 
-MARKET_CACHE_TTL_SECONDS = int(os.environ.get("MARKET_CACHE_TTL_SECONDS", "300"))
+MARKET_CACHE_TTL_SECONDS = int(
+    os.environ.get("MARKET_CACHE_TTL_SECONDS", "300"))
 GEOCODE_COUNTRY_FILTER = os.environ.get("GEOCODE_COUNTRY_FILTER", "")
 
 EMAIL_SMTP_HOST = os.environ.get("EMAIL_SMTP_HOST", "smtp.gmail.com")
 EMAIL_SMTP_PORT = int(os.environ.get("EMAIL_SMTP_PORT", "587"))
-EMAIL_FROM_ADDRESS = os.environ.get("EMAIL_FROM_ADDRESS", "jouledynamicscto@gmail.com")
+EMAIL_FROM_ADDRESS = os.environ.get(
+    "EMAIL_FROM_ADDRESS", "jouledynamicscto@gmail.com")
 EMAIL_SMTP_PASSWORD = os.environ.get("EMAIL_SMTP_PASSWORD", "")
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "")
 RESEND_FROM_ADDRESS = os.environ.get(
@@ -56,12 +59,15 @@ RESEND_FROM_ADDRESS = os.environ.get(
 )
 ALERT_BASE_URL = os.environ.get(
     "ALERT_BASE_URL",
-    os.environ.get("RENDER_EXTERNAL_URL", os.environ.get("CONFIRMATION_BASE_URL", "")),
+    os.environ.get("RENDER_EXTERNAL_URL", os.environ.get(
+        "CONFIRMATION_BASE_URL", "")),
 )
 SUPABASE_SERVICE_ROLE_KEY = os.environ.get(
     "SUPABASE_SERVICE_ROLE_KEY", os.environ.get("SUPABASE_KEY", "")
 )
 INTERNAL_API_KEY = os.environ.get("INTERNAL_API_KEY", "")
 ALERT_COOLDOWN_HOURS = int(os.environ.get("ALERT_COOLDOWN_HOURS", "24"))
-MAX_SUBSCRIPTIONS_PER_EMAIL = int(os.environ.get("MAX_SUBSCRIPTIONS_PER_EMAIL", "5"))
-CONFIRMATION_EXPIRY_HOURS = int(os.environ.get("CONFIRMATION_EXPIRY_HOURS", "48"))
+MAX_SUBSCRIPTIONS_PER_EMAIL = int(
+    os.environ.get("MAX_SUBSCRIPTIONS_PER_EMAIL", "5"))
+CONFIRMATION_EXPIRY_HOURS = int(
+    os.environ.get("CONFIRMATION_EXPIRY_HOURS", "48"))

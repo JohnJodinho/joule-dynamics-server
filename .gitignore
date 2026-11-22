@@ -1,7 +1,9 @@
 venv312/
 venv*/
 .venv/
-tests/
+tests/*
+!tests/
+!tests/test_embedding_service.py
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]

@@ -7,7 +7,8 @@ from config import SUPABASE_URL, SUPABASE_KEY
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
-_PYTHON_SIDE_TOOLS = {"generate_data_export", "geocode_address", "suggest_actions", "generate_contact_buttons"}
+_PYTHON_SIDE_TOOLS = {"generate_data_export", "geocode_address",
+                      "suggest_actions", "generate_contact_buttons"}
 _VALID_POSITIONS = {"top", "bottom", "middle"}
 
 
@@ -106,8 +107,10 @@ def _norm_market_trend(args: dict) -> dict:
 
 def _norm_spike_alerts(args: dict) -> dict:
     """Normalizes parameters for get_spike_alerts."""
-    thresh = float(_first_val(args, "threshold_param", "p_threshold", "threshold", default=25.0))
-    days = _clamp(_first_val(args, "days_param", "p_days", "days"), 1, 30, default=7)
+    thresh = float(_first_val(args, "threshold_param",
+                   "p_threshold", "threshold", default=25.0))
+    days = _clamp(_first_val(args, "days_param",
+                  "p_days", "days"), 1, 30, default=7)
     market = _first_val(args, "p_market", "market")
     limit = _clamp(_first_val(args, "p_limit", "limit"), 1, 15, default=8)
     pos = _norm_rank_pos(_first_val(args, "p_rank_position", "rank_position"))
@@ -122,9 +125,11 @@ def _norm_spike_alerts(args: dict) -> dict:
 
 def _norm_rate_anomaly_report(args: dict) -> dict:
     """Normalizes parameters for get_rate_anomaly_report."""
-    search = _first_val(args, "p_property_search", "p_search", "p_market", "property_search")
+    search = _first_val(args, "p_property_search",
+                        "p_search", "p_market", "property_search")
     days = _clamp(_first_val(args, "p_days", "days"), 1, 90, default=30)
-    dev = float(_first_val(args, "p_deviation_threshold", "p_threshold", "deviation_threshold", default=25.0))
+    dev = float(_first_val(args, "p_deviation_threshold",
+                "p_threshold", "deviation_threshold", default=25.0))
     return {
         "p_property_search": str(search) if search else None,
         "p_days": days,
@@ -148,7 +153,8 @@ def _norm_most_volatile_properties(args: dict) -> dict:
 
 def _norm_property_snapshot(args: dict) -> dict:
     """Normalizes parameters for get_property_snapshot."""
-    search = _first_val(args, "p_property_search", "p_property_id", "property_search", "property_id")
+    search = _first_val(args, "p_property_search",
+                        "p_property_id", "property_search", "property_id")
     if not search:
         return {"status": "error", "message": "get_property_snapshot requires p_property_search (UUID or property title)."}
     return {"p_property_search": str(search)}
@@ -156,10 +162,12 @@ def _norm_property_snapshot(args: dict) -> dict:
 
 def _norm_property_rate_changes(args: dict) -> dict:
     """Normalizes parameters for get_property_rate_changes."""
-    search = _first_val(args, "property_search", "p_property_search", "p_property_id", "property_id", "p_market", default="")
+    search = _first_val(args, "property_search", "p_property_search",
+                        "p_property_id", "property_id", "p_market", default="")
     start = _first_val(args, "start_date", "p_start_date")
     end = _first_val(args, "end_date", "p_end_date")
-    days = _clamp(_first_val(args, "days_param", "p_days", "days"), 1, 90, default=14)
+    days = _clamp(_first_val(args, "days_param",
+                  "p_days", "days"), 1, 90, default=14)
     comp = _clamp(args.get("compare_window_days"), 1, 14, default=1)
     limit = _clamp(_first_val(args, "p_limit", "limit"), 1, 30, default=14)
     return {
@@ -186,7 +194,8 @@ def _norm_search_properties(args: dict) -> dict:
     market = _first_val(args, "p_market", "market")
     platform = _first_val(args, "p_platform", "platform")
     bedrooms = _first_val(args, "p_bedrooms", "bedrooms")
-    avail = args.get("p_available") if "p_available" in args else args.get("available")
+    avail = args.get(
+        "p_available") if "p_available" in args else args.get("available")
     is_act = args.get("p_is_active") if "p_is_active" in args else True
     pos = _norm_rank_pos(_first_val(args, "p_rank_position", "rank_position"))
     sort_by = _first_val(args, "p_sort_by", "sort_by", default="rate")
@@ -236,8 +245,10 @@ def _norm_nearby_properties(args: dict) -> dict:
 
 def _norm_distance_km(args: dict) -> dict:
     """Normalizes parameters for get_distance_km."""
-    p_a = _first_val(args, "property_a_id", "p_from_property_id", "from_property_id")
-    p_b = _first_val(args, "property_b_id", "p_to_property_id", "to_property_id")
+    p_a = _first_val(args, "property_a_id",
+                     "p_from_property_id", "from_property_id")
+    p_b = _first_val(args, "property_b_id",
+                     "p_to_property_id", "to_property_id")
     if not is_valid_uuid(p_a) or not is_valid_uuid(p_b):
         return {"status": "error", "message": "Invalid UUID format. Both property IDs must be valid UUIDs."}
     return {
@@ -260,10 +271,12 @@ def _norm_recently_changed_tracking(args: dict) -> dict:
 
 def _norm_property_detail(args: dict) -> dict:
     """Normalizes parameters for get_property_detail."""
-    search = _first_val(args, "p_property_search", "property_search", "property_id", "name")
+    search = _first_val(args, "p_property_search",
+                        "property_search", "property_id", "name")
     if not search:
         return {"status": "error", "message": "get_property_detail requires p_property_search (UUID or property title)."}
-    days = _clamp(_first_val(args, "p_history_days", "history_days", "days"), 1, 30, default=14)
+    days = _clamp(_first_val(args, "p_history_days",
+                  "history_days", "days"), 1, 30, default=14)
     return {
         "p_property_search": str(search),
         "p_history_days": days,
