@@ -4,11 +4,13 @@ Application entry point for the Joule Dynamics Intelligence API.
 
 import os
 import uvicorn
-from fastapi import FastAPI, APIRouter
+from fastapi import FastAPI, APIRouter, Request
 from fastapi.middleware.cors import CORSMiddleware
 from dotenv import load_dotenv
 
 load_dotenv()
+
+from config import ALLOWED_ORIGINS
 
 from langfuse import get_client
 from openinference.instrumentation.groq import GroqInstrumentor
@@ -30,7 +32,7 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_methods=["POST", "GET"],
     allow_headers=["*"],
 )
@@ -50,9 +52,9 @@ _compat = APIRouter(tags=["Deprecated — use /api/v1/rag/chat"])
 
 
 @_compat.post("/api/rag/chat", deprecated=True, include_in_schema=False)
-def rag_chat_compat(req: RagChatRequest):
+def rag_chat_compat(req: RagChatRequest, request: Request):
     """Deprecated: forwards to /api/v1/rag/chat for backwards compatibility."""
-    return rag_chat(req)
+    return rag_chat(req, request)
 
 
 app.include_router(_compat)

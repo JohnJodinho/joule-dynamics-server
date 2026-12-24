@@ -9,7 +9,7 @@ import os
 import uuid
 from services.embedding_service import embed_texts
 from supabase import create_client, Client
-from config import SUPABASE_URL, SUPABASE_KEY
+from config import SUPABASE_SERVICE_ROLE_KEY, SUPABASE_URL
 from services.observability import setup_logger
 
 logger = setup_logger(__name__)
@@ -140,7 +140,7 @@ def ensure_ingested():
     """Synchronizes methodology documents and their vectors to Supabase."""
     logger.info("Verifying ingestion state...")
     methodology_docs = _load_methodology_docs()
-    supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+    supabase: Client = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
     reconcile_real_estate_kb(supabase, methodology_docs)
 
 
