@@ -10,13 +10,19 @@ import json
 import logging
 from typing import Any, AsyncIterator, Dict, List, Optional
 
-from fastapi import APIRouter, Query, Request, status
+from fastapi import APIRouter, Query, Request, Response, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from services.groq_service import process_chat_message, stream_chat_message
 from services.groq_client import is_structural_error
 from services.rate_limiter import limiter
+from services.session import (
+    get_history,
+    is_session_live,
+    issue_session_id,
+    verify_session_token,
+)
 from services.supabase_service import supabase_admin
 from services.observability import setup_logger
 
@@ -30,7 +36,7 @@ router = APIRouter(
 
 class ChatRequest(BaseModel):
     message:    str                         = Field(..., min_length=1, max_length=2000)
-    session_id: str                         = Field(..., min_length=1, max_length=128)
+    session_id: Optional[str]               = Field(default=None, max_length=128)
     context:    Optional[Dict[str, Any]]    = Field(default_factory=dict)
 
 
@@ -70,6 +76,141 @@ def _check_rate_limit(client_key: str):
     limiter.check_rate_limit(client_key)
 
 
+# ── Server issued sessions (SES-01) ──────────────────────────────────────
+# Session ids are issued by the server only. A token is the raw 128 bit id
+# plus an HMAC-SHA256 signature (see services/session.py). Only a verified
+# token reaches the chat routes, and the rate limit is keyed by the
+# verified raw id, so rotating ids cannot reset the chat limit: issuance
+# itself is rate limited by caller IP with the same limiter.
+# Cookie name: session_id. The token is also returned in the body, and the
+# frontend stores it in localStorage and sends it in every chat request.
+
+
+def _token_from_request(request: Request, supplied: Optional[str]) -> Optional[str]:
+    """Session token from the request body or query, else the cookie."""
+    if supplied:
+        return supplied
+    return request.cookies.get("session_id")
+
+
+def _resolve_session_id(request: Request, supplied: Optional[str]) -> Optional[str]:
+    """Verifies the supplied token and returns the raw id, or None.
+
+    None covers every rejection: missing, malformed, forged, unknown or
+    expired. Callers answer all of them with a 400 INVALID_SESSION.
+    """
+    token = _token_from_request(request, supplied)
+    if not token:
+        return None
+    raw_id = verify_session_token(token)
+    if raw_id is None:
+        return None
+    try:
+        if not is_session_live(raw_id):
+            return None
+    except Exception as exc:
+        logger.error(f"Session lookup failed: {exc}")
+        raise
+    return raw_id
+
+
+def _rate_limit_error_response(rate_exc: Exception) -> JSONResponse:
+    """Standard 429 body for a rate limit failure."""
+    return _error(
+        code="RATE_LIMIT_EXCEEDED",
+        message=str(getattr(rate_exc, "detail", "Too many requests. Please wait before trying again.")),
+        retryable=True,
+        http_status=status.HTTP_429_TOO_MANY_REQUESTS,
+    )
+
+
+@router.post(
+    "/session",
+    summary="Issue a server signed session id",
+    responses={
+        429: {"model": ErrorResponse, "description": "Rate limit exceeded"},
+        503: {"model": ErrorResponse, "description": "Session signing not configured"},
+    },
+)
+async def create_session(request: Request, response: Response):
+    """Issues a random 128 bit session id signed with the server secret.
+
+    Issuance is rate limited by caller IP with the same limiter as chat
+    (10 per minute, 50 per day), so rotating ids cannot reset the chat
+    limit. The token is returned in the body and set as an HttpOnly
+    cookie. The database row for the id is created at issuance.
+    """
+    client_ip = request.client.host if request.client else "unknown"
+    try:
+        limiter.check_rate_limit(f"issue:{client_ip}")
+    except Exception as rate_exc:
+        return _rate_limit_error_response(rate_exc)
+    try:
+        token = issue_session_id()
+    except RuntimeError:
+        logger.error("Session issuance failed: no signing secret configured")
+        return _error(
+            code="SESSION_UNAVAILABLE",
+            message="Sessions are temporarily unavailable. Please try again in a moment.",
+            retryable=True,
+            http_status=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+    response.set_cookie(
+        key="session_id",
+        value=token,
+        max_age=3600,
+        httponly=True,
+        secure=True,
+        samesite="none",
+        path="/api/v1/real-estate",
+    )
+    return {"session_id": token}
+
+
+@router.get(
+    "/session/history",
+    summary="Fetch the stored history for a server issued session id",
+    responses={
+        400: {"model": ErrorResponse, "description": "Invalid session id"},
+        404: {"model": ErrorResponse, "description": "Session unknown or expired"},
+    },
+)
+async def get_session_history(
+    request: Request,
+    session_id: Optional[str] = Query(default=None),
+):
+    """Returns the stored messages for a verified session id.
+
+    The id comes from the session_id query parameter, or the session_id
+    cookie when no query parameter is given. An invalid signature gets a
+    400; a valid id that is unknown or expired gets a 404.
+    """
+    token = _token_from_request(request, session_id)
+    if not token:
+        return _error(
+            code="INVALID_SESSION",
+            message="A valid session id is required.",
+            retryable=False,
+            http_status=status.HTTP_400_BAD_REQUEST,
+        )
+    raw_id = verify_session_token(token)
+    if raw_id is None:
+        return _error(
+            code="INVALID_SESSION",
+            message="The session id is not valid. Please start a new chat.",
+            retryable=False,
+            http_status=status.HTTP_400_BAD_REQUEST,
+        )
+    if not is_session_live(raw_id):
+        return _error(
+            code="SESSION_NOT_FOUND",
+            message="The session is unknown or has expired. Please start a new chat.",
+            retryable=False,
+            http_status=status.HTTP_404_NOT_FOUND,
+        )
+    return {"session_id": raw_id, "messages": get_history(raw_id)}
+
+
 @router.post(
     "/chat",
     response_model=ChatResponse,
@@ -83,21 +224,31 @@ def _check_rate_limit(client_key: str):
 )
 async def handle_real_estate_chat(payload: ChatRequest, request: Request):
     """Handles non-streaming conversational turns for backward compatibility."""
-    client_key = payload.session_id or request.client.host
     try:
-        _check_rate_limit(client_key)
-    except Exception as rate_exc:
+        raw_id = _resolve_session_id(request, payload.session_id)
+    except Exception:
         return _error(
-            code="RATE_LIMIT_EXCEEDED",
-            message=str(getattr(rate_exc, "detail", "Too many requests. Please wait before trying again.")),
+            code="UPSTREAM_UNAVAILABLE",
+            message="The session store is temporarily unavailable. Please try again in a moment.",
             retryable=True,
-            http_status=status.HTTP_429_TOO_MANY_REQUESTS,
+            http_status=status.HTTP_503_SERVICE_UNAVAILABLE,
         )
+    if raw_id is None:
+        return _error(
+            code="INVALID_SESSION",
+            message="A valid session id is required. Please start a new chat.",
+            retryable=False,
+            http_status=status.HTTP_400_BAD_REQUEST,
+        )
+    try:
+        _check_rate_limit(raw_id)
+    except Exception as rate_exc:
+        return _rate_limit_error_response(rate_exc)
 
     try:
         result = await process_chat_message(
             user_query=payload.message,
-            session_id=payload.session_id,
+            session_id=raw_id,
             session_context=payload.context or {},
         )
         return ChatResponse(
@@ -108,7 +259,7 @@ async def handle_real_estate_chat(payload: ChatRequest, request: Request):
         )
 
     except Exception as exc:
-        return _handle_exception(exc, payload.session_id)
+        return _handle_exception(exc, raw_id)
 
 
 @router.post(
@@ -125,9 +276,20 @@ async def handle_real_estate_chat(payload: ChatRequest, request: Request):
 )
 async def handle_real_estate_chat_stream(payload: ChatRequest, request: Request):
     """SSE streaming endpoint providing status, tool calls, and text tokens."""
-    client_key = payload.session_id or request.client.host
     try:
-        _check_rate_limit(client_key)
+        raw_id = _resolve_session_id(request, payload.session_id)
+    except Exception:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"error": {"code": "UPSTREAM_UNAVAILABLE", "message": "The session store is temporarily unavailable. Please try again in a moment.", "retryable": True}},
+        )
+    if raw_id is None:
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"error": {"code": "INVALID_SESSION", "message": "A valid session id is required. Please start a new chat.", "retryable": False}},
+        )
+    try:
+        _check_rate_limit(raw_id)
     except Exception as rate_exc:
         msg = str(getattr(rate_exc, "detail", "Too many requests. Please wait before trying again."))
         return StreamingResponse(
@@ -140,7 +302,7 @@ async def handle_real_estate_chat_stream(payload: ChatRequest, request: Request)
         try:
             async for event in stream_chat_message(
                 user_query=payload.message,
-                session_id=payload.session_id,
+                session_id=raw_id,
                 session_context=payload.context or {},
             ):
                 event_type = event.get("type", "token")
@@ -152,7 +314,7 @@ async def handle_real_estate_chat_stream(payload: ChatRequest, request: Request)
                     yield f"event: {event_type}\ndata: {data}\n\n"
 
         except Exception as exc:
-            logger.error(f"SSE stream error [{payload.session_id}]: {exc}", exc_info=True)
+            logger.error(f"SSE stream error [{raw_id}]: {exc}", exc_info=True)
             err_payload = json.dumps({
                 "type": "error",
                 "code": "STREAM_ERROR",
