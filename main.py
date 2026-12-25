@@ -10,7 +10,8 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from config import ALLOWED_ORIGINS
+from config import ALLOWED_ORIGINS, EMBEDDING_API_BASE_URL
+from urllib.parse import urlparse
 
 from langfuse import get_client
 from openinference.instrumentation.groq import GroqInstrumentor
@@ -43,6 +44,7 @@ unified_ingest.ensure_ingested()
 from services.market_registry import market_registry
 market_registry.refresh()
 logger.info(f"Market registry initialized: {market_registry.get_markets()}")
+logger.info(f"Embedding service host: {urlparse(EMBEDDING_API_BASE_URL).netloc or EMBEDDING_API_BASE_URL}")
 
 from routes import v1_router
 app.include_router(v1_router)
