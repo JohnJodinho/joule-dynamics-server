@@ -8,12 +8,13 @@ import logging
 import os
 from typing import Optional
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, Request, status
 from fastapi.responses import JSONResponse
 from groq import Groq
 from pydantic import BaseModel, Field
 
 from services.embedding_service import embed_texts
+from services.rate_limiter import limiter
 from kb_docs import KB_DOCS
 
 logger = logging.getLogger(__name__)
@@ -92,13 +93,28 @@ def _ask_groq(question: str, context: str, model: str = "llama-3.3-70b-versatile
     "/chat",
     response_model=RagChatResponse,
     responses={
+        429: {"description": "Rate limit exceeded"},
         503: {"description": "AI service unavailable"},
         500: {"description": "Unexpected server error"},
     },
     summary="Customer support RAG chat (Amara Home & Kitchen)",
 )
-def rag_chat(req: RagChatRequest):
+def rag_chat(req: RagChatRequest, request: Request):
     """Answers customer queries based on the Amara Home & Kitchen knowledge base."""
+    # Same rate limit check as the real estate chat routes (SEC-04). The
+    # RAG route has no session id, so the caller IP is the key. A per key
+    # daily cap that cannot be reset by rotating session ids waits for the
+    # server issued session id in Phase 4 (SES-01).
+    client_key = request.client.host if request.client else "unknown"
+    try:
+        limiter.check_rate_limit(client_key)
+    except Exception as rate_exc:
+        return JSONResponse(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            content={"error": {"code": "RATE_LIMIT_EXCEEDED",
+                               "message": str(getattr(rate_exc, "detail", "Too many requests. Please wait before trying again.")),
+                               "retryable": True}},
+        )
     try:
         context_chunks = _retrieve(req.question)
     except Exception as exc:

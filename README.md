@@ -195,7 +195,6 @@ Every request and worker job passing through `joule-dynamics-server` is instrume
 
 - **Step-by-Step Trajectory Tracking:** Captures multi-round LLM tool calls, arguments, database query responses, and final streaming text.
 - **Worker & Email Telemetry:** Traces background alert evaluations, digest dispatches, and token cleanups.
-- **Diagnostic Network Probe:** Real-time endpoint (`GET /api/v1/internal/diagnose-smtp`) verifies Resend API key status, HTTP 443 connectivity, and socket reachability on ports 587 and 465.
 
 ---
 
@@ -257,7 +256,6 @@ All internal endpoints require header: `X-Internal-Key: <INTERNAL_API_KEY>`.
 | `POST` | `/api/v1/internal/send-digests`    | Compiles and dispatches pending daily/weekly market digests.         |
 | `POST` | `/api/v1/internal/cleanup-alerts`  | Deletes unconfirmed subscriptions older than 48 hours.               |
 | `POST` | `/api/v1/internal/run-all-workers` | Master trigger executing evaluate, digest, and cleanup sequentially. |
-| `GET`  | `/api/v1/internal/diagnose-smtp`   | Network connectivity probe for Resend HTTPS and SMTP port status.    |
 
 ---
 

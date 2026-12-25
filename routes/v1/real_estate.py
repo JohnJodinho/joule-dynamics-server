@@ -10,13 +10,14 @@ import json
 import logging
 from typing import Any, AsyncIterator, Dict, List, Optional
 
-from fastapi import APIRouter, Request, status
+from fastapi import APIRouter, Query, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from services.groq_service import process_chat_message, stream_chat_message
 from services.groq_client import is_structural_error
 from services.rate_limiter import limiter
+from services.supabase_service import supabase_admin
 from services.observability import setup_logger
 
 logger = setup_logger(__name__)
@@ -187,6 +188,220 @@ async def get_starter_prompts():
             "Compare the top 3 available Airbnb properties.",
         ]
     }
+
+
+# ── Dashboard reads (SEC-01) ─────────────────────────────────────────────
+# The browser used to query Supabase views and RPCs direct with the
+# publishable key. Those reads now go through these routes, which use the
+# service role client, so anon grants on the views and RPCs can be revoked.
+# Only the fields the pages need are returned. No Supabase key is ever sent
+# to the browser from here.
+
+
+def _dashboard_error(exc: Exception) -> JSONResponse:
+    """Maps a Supabase failure on a dashboard route to a 503."""
+    logger.error(f"Dashboard read failed: {exc}")
+    return _error(
+        code="UPSTREAM_UNAVAILABLE",
+        message="Dashboard data is temporarily unavailable. Please try again in a moment.",
+        retryable=True,
+        http_status=status.HTTP_503_SERVICE_UNAVAILABLE,
+    )
+
+
+def _parse_ids(raw: Optional[str]) -> Optional[List[str]]:
+    """Parses a comma separated id list, dropping blanks."""
+    if not raw:
+        return None
+    ids = [part.strip() for part in raw.split(",") if part.strip()]
+    return ids or None
+
+
+@router.get(
+    "/dashboard/kpis",
+    summary="Dashboard KPIs for the current filters (service role read)",
+)
+async def get_dashboard_kpis(
+    market: Optional[str] = Query(default=None),
+    platform: Optional[str] = Query(default=None),
+    bedrooms: Optional[int] = Query(default=None),
+    is_active: Optional[bool] = Query(default=None),
+    property_ids: Optional[str] = Query(default=None),
+    start_date: Optional[str] = Query(default=None),
+    end_date: Optional[str] = Query(default=None),
+):
+    """Calls the 7 argument get_dashboard_kpis overload and returns its full
+    result. Callers read only the block they need. The zero argument
+    overload is ambiguous through PostgREST, so it is never called."""
+    params: Dict[str, Any] = {}
+    if market is not None:
+        params["p_market"] = market
+    if platform is not None:
+        params["p_platform"] = platform
+    if bedrooms is not None:
+        params["p_bedrooms"] = bedrooms
+    if is_active is not None:
+        params["p_is_active"] = is_active
+    ids = _parse_ids(property_ids)
+    if ids is not None:
+        params["p_property_ids"] = ids
+    if start_date is not None:
+        params["p_start_date"] = start_date
+    if end_date is not None:
+        params["p_end_date"] = end_date
+    try:
+        res = supabase_admin.rpc("get_dashboard_kpis", params).execute()
+    except Exception as exc:
+        return _dashboard_error(exc)
+    return res.data
+
+
+@router.get(
+    "/dashboard/volatility",
+    summary="Filtered v_rate_volatility rows for the dashboard",
+)
+async def get_dashboard_volatility(
+    market: Optional[str] = Query(default=None),
+    markets: Optional[str] = Query(default=None),
+    platform: Optional[str] = Query(default=None),
+    bedrooms: Optional[int] = Query(default=None),
+    is_active: Optional[bool] = Query(default=None),
+    property_ids: Optional[str] = Query(default=None),
+    start_date: Optional[str] = Query(default=None),
+    end_date: Optional[str] = Query(default=None),
+    limit: int = Query(default=2500, ge=1, le=2500),
+):
+    """Filtered rate rows, newest first, capped at 2500 rows like the old
+    browser query. One comma separated markets value covers the country
+    filter, which the page expands to markets itself."""
+    try:
+        query = (
+            supabase_admin.table("v_rate_volatility")
+            .select("*")
+            .order("recorded_at", desc=True)
+            .order("stay_date", desc=True)
+            .limit(limit)
+        )
+        if market is not None:
+            query = query.eq("market", market)
+        market_list = _parse_ids(markets)
+        if market_list is not None:
+            query = query.in_("market", market_list)
+        if platform is not None:
+            query = query.eq("platform", platform)
+        if bedrooms is not None:
+            query = query.eq("bedrooms", bedrooms)
+        if is_active is not None:
+            query = query.eq("is_active", is_active)
+        ids = _parse_ids(property_ids)
+        if ids is not None:
+            query = query.in_("property_id", ids)
+        if start_date is not None:
+            query = query.gte("stay_date", start_date)
+        if end_date is not None:
+            query = query.lte("stay_date", end_date)
+        res = query.execute()
+    except Exception as exc:
+        return _dashboard_error(exc)
+    return res.data
+
+
+@router.get(
+    "/dashboard/properties",
+    summary="Distinct tracked properties for the filter dropdowns",
+)
+async def get_dashboard_properties():
+    """One entry per property from v_rate_volatility, deduplicated server
+    side. Replaces the once only wide browser fetch the page used for its
+    filter dropdowns."""
+    try:
+        res = (
+            supabase_admin.table("v_rate_volatility")
+            .select("property_id, property_name, market, platform, bedrooms, is_active")
+            .order("recorded_at", desc=True)
+            .limit(2500)
+            .execute()
+        )
+    except Exception as exc:
+        return _dashboard_error(exc)
+    seen: Dict[str, Dict[str, Any]] = {}
+    for row in res.data or []:
+        pid = row.get("property_id")
+        if pid and pid not in seen:
+            seen[pid] = {
+                "id": pid,
+                "name": row.get("property_name"),
+                "market": row.get("market"),
+                "platform": row.get("platform"),
+                "bedrooms": row.get("bedrooms"),
+            }
+    props = sorted(
+        seen.values(),
+        key=lambda p: ((p.get("market") or ""), (p.get("name") or "")),
+    )
+    return props
+
+
+@router.get(
+    "/dashboard/scrape-health",
+    summary="Latest scrape health per job type and platform",
+)
+async def get_dashboard_scrape_health():
+    """All rows of v_scrape_health, one per job type and platform."""
+    try:
+        res = supabase_admin.table("v_scrape_health").select("*").execute()
+    except Exception as exc:
+        return _dashboard_error(exc)
+    return res.data
+
+
+@router.get(
+    "/dashboard/recent-runs",
+    summary="Recent scrape runs, newest first",
+)
+async def get_dashboard_recent_runs(
+    job_type: Optional[str] = Query(default=None),
+    limit: int = Query(default=5, ge=1, le=100),
+):
+    """Recent rows of v_recent_runs. Pass job_type to match a substring,
+    such as REAL_ESTATE. The page asks for 5 real estate runs."""
+    try:
+        query = (
+            supabase_admin.table("v_recent_runs")
+            .select("*")
+            .order("started_at", desc=True)
+            .limit(limit)
+        )
+        if job_type is not None:
+            query = query.ilike("job_type", f"%{job_type}%")
+        res = query.execute()
+    except Exception as exc:
+        return _dashboard_error(exc)
+    return res.data
+
+
+@router.get(
+    "/dashboard/runs",
+    summary="Recent scrape runs for the health strip",
+)
+async def get_dashboard_runs(
+    limit: int = Query(default=100, ge=1, le=500),
+):
+    """Recent rows of v_recent_runs with no job filter. The health strip
+    reads these and picks the latest run per job type itself. Capped at
+    100 rows by default; the old browser fetch had no cap on a view that
+    holds every scrape run."""
+    try:
+        res = (
+            supabase_admin.table("v_recent_runs")
+            .select("*")
+            .order("started_at", desc=True)
+            .limit(limit)
+            .execute()
+        )
+    except Exception as exc:
+        return _dashboard_error(exc)
+    return res.data
 
 
 def _handle_exception(exc: Exception, session_id: str) -> JSONResponse:

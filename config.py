@@ -66,6 +66,14 @@ SUPABASE_SERVICE_ROLE_KEY = os.environ.get(
     "SUPABASE_SERVICE_ROLE_KEY", os.environ.get("SUPABASE_KEY", "")
 )
 INTERNAL_API_KEY = os.environ.get("INTERNAL_API_KEY", "")
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.environ.get(
+        "ALLOWED_ORIGINS",
+        "https://jouledynamics.me,https://www.jouledynamics.me",
+    ).split(",")
+    if origin.strip()
+]
 ALERT_COOLDOWN_HOURS = int(os.environ.get("ALERT_COOLDOWN_HOURS", "24"))
 MAX_SUBSCRIPTIONS_PER_EMAIL = int(
     os.environ.get("MAX_SUBSCRIPTIONS_PER_EMAIL", "5"))

@@ -3,9 +3,19 @@ import re
 from datetime import date as dt_date
 from supabase import create_client, Client
 from services.embedding_service import embed_texts
-from config import SUPABASE_URL, SUPABASE_KEY
+from config import SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY
 
-supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+# Backend data client. Uses the service role key, not the publishable key:
+# SEC-01 revokes the anon grants on the views and RPCs, so a client holding
+# the publishable key can no longer read them. The backend is trusted
+# server side code, so it reads through the service role key. The
+# publishable key is not used by any backend code after this change.
+supabase: Client = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
+
+# Service role client: bypasses RLS. Used only by backend dashboard routes
+# (SEC-01) so the browser never calls Supabase direct. Never expose this
+# client or its key to the frontend.
+supabase_admin: Client = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
 
 _PYTHON_SIDE_TOOLS = {"generate_data_export", "geocode_address",
                       "suggest_actions", "generate_contact_buttons"}
