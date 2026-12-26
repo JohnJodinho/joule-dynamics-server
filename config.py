@@ -66,6 +66,7 @@ SUPABASE_SERVICE_ROLE_KEY = os.environ.get(
     "SUPABASE_SERVICE_ROLE_KEY", os.environ.get("SUPABASE_KEY", "")
 )
 INTERNAL_API_KEY = os.environ.get("INTERNAL_API_KEY", "")
+SESSION_SIGNING_KEY = os.environ.get("SESSION_SIGNING_KEY", "")
 ALLOWED_ORIGINS = [
     origin.strip()
     for origin in os.environ.get(
