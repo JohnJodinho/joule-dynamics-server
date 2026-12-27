@@ -14,7 +14,7 @@ from groq import Groq
 from pydantic import BaseModel, Field
 
 from services.embedding_service import embed_texts
-from services.rate_limiter import limiter
+from services.rate_limiter import get_client_ip, limiter
 from kb_docs import KB_DOCS
 
 logger = logging.getLogger(__name__)
@@ -105,7 +105,7 @@ def rag_chat(req: RagChatRequest, request: Request):
     # RAG route has no session id, so the caller IP is the key. A per key
     # daily cap that cannot be reset by rotating session ids waits for the
     # server issued session id in Phase 4 (SES-01).
-    client_key = request.client.host if request.client else "unknown"
+    client_key = get_client_ip(request)
     try:
         limiter.check_rate_limit(client_key)
     except Exception as rate_exc:

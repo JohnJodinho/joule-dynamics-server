@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 
 from services.groq_service import process_chat_message, stream_chat_message
 from services.groq_client import is_structural_error
-from services.rate_limiter import limiter
+from services.rate_limiter import get_client_ip, limiter
 from services.session import (
     get_history,
     is_session_live,
@@ -140,7 +140,7 @@ async def create_session(request: Request, response: Response):
     limit. The token is returned in the body and set as an HttpOnly
     cookie. The database row for the id is created at issuance.
     """
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = get_client_ip(request)
     try:
         limiter.check_rate_limit(f"issue:{client_ip}")
     except Exception as rate_exc:

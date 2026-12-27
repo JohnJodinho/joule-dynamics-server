@@ -6,7 +6,33 @@ In-memory session rate limiter enforcing minute and daily rate limits.
 
 import time
 from collections import defaultdict
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
+
+
+def get_client_ip(request: Request) -> str:
+    """Returns the caller IP for rate limiting, stable behind proxies.
+
+    The service runs behind Cloudflare and Render, so request.client.host
+    is the direct peer IP, which varies from call to call and makes a
+    per IP limit unenforceable live. Prefer the header the proxy chain
+    sets: CF-Connecting-IP is set by Cloudflare to the IP it saw, then
+    the leftmost entry of X-Forwarded-For, then the direct peer IP.
+    Only the leftmost X-Forwarded-For entry is used, so extra entries
+    appended downstream do not change the key.
+    """
+    forwarded = request.headers.get("cf-connecting-ip")
+    if forwarded:
+        forwarded = forwarded.strip()
+        if forwarded:
+            return forwarded
+    xff = request.headers.get("x-forwarded-for")
+    if xff:
+        first = xff.split(",")[0].strip()
+        if first:
+            return first
+    if request.client:
+        return request.client.host
+    return "unknown"
 
 
 def _is_idle_session(times: list, cutoff: float) -> bool:
