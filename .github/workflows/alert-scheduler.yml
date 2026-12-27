@@ -1,0 +1,63 @@
+name: Alert scheduler
+
+# ALR-08: GitHub Actions scheduled workflow (free).
+# Hourly: evaluate alerts and send digests due at the subscriber chosen hour.
+# Daily at 03:15 UTC: clean up stale pending subscriptions.
+# Secrets required: RENDER_API_ENDPOINT (already used by render-wake) and
+# INTERNAL_API_KEY (same value as the Render env var of that name).
+
+on:
+  schedule:
+    - cron: "0 * * * *"
+    - cron: "15 3 * * *"
+  workflow_dispatch:
+    inputs:
+      job:
+        description: Which worker to run
+        type: choice
+        default: hourly
+        options:
+          - hourly
+          - evaluate-alerts
+          - send-digests
+          - cleanup-alerts
+
+concurrency:
+  group: alert-scheduler
+  cancel-in-progress: false
+
+jobs:
+  alerts:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run alert workers
+        env:
+          RENDER_API_ENDPOINT: ${{ secrets.RENDER_API_ENDPOINT }}
+          INTERNAL_API_KEY: ${{ secrets.INTERNAL_API_KEY }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          INPUT_JOB: ${{ inputs.job }}
+        run: |
+          set -euo pipefail
+          test -n "$RENDER_API_ENDPOINT"
+          test -n "$INTERNAL_API_KEY"
+          base="${RENDER_API_ENDPOINT%/}"
+          base="${base%/health}"
+          # Wake the service first so worker calls do not race a cold start.
+          curl --fail --silent --show-error --max-time 120 "$base/health"
+          echo
+          run_worker() {
+            echo "Calling $1"
+            curl --fail --silent --show-error --max-time 300 \
+              -X POST -H "X-Internal-Key: $INTERNAL_API_KEY" \
+              "$base/api/v1/internal/$1"
+            echo
+          }
+          if [ "$EVENT_NAME" = "schedule" ] && [ "$EVENT_SCHEDULE" = "15 3 * * *" ]; then
+            run_worker cleanup-alerts
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_JOB" != "hourly" ]; then
+            run_worker "$INPUT_JOB"
+          else
+            run_worker evaluate-alerts
+            run_worker send-digests
+          fi

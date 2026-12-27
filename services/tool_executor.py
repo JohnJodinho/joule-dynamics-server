@@ -94,6 +94,7 @@ async def _alert_subscription_handler(func_args: dict) -> dict:
         criteria_type=func_args.get("criteria_type", ""),
         criteria=func_args.get("criteria", {}),
         raw_text=func_args.get("raw_request_text", ""),
+        digest_hour=func_args.get("digest_hour"),
     )
 
 

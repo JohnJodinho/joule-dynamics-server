@@ -324,7 +324,7 @@ SUPABASE_SERVICE_ROLE_KEY=your_supabase_service_role_key
 
 # ── Resend Email Dispatch (Primary - HTTPS 443) ──
 RESEND_API_KEY=re_your_resend_api_key_here
-RESEND_FROM_ADDRESS=Pulse AI <onboarding@resend.dev>
+RESEND_FROM_ADDRESS=Pulse AI <alerts@jouledynamics.me>
 
 # ── Alert Subscriptions Configuration ──
 ALERT_BASE_URL=https://your-service.onrender.com
@@ -372,6 +372,8 @@ Render deploys the repository using the root `Dockerfile`. The container listens
 
 The GitHub Actions workflow `.github/workflows/render-wake.yml` calls `/health` hourly. Set the repository Actions secret `RENDER_API_ENDPOINT` to the Render base URL (for example `https://your-service.onrender.com`) or the full health URL; the workflow adds `/health` when needed. No Render API token is needed because the action makes a public health request. On Render's Free plan an hourly ping wakes a sleeping service but does not keep it continuously awake; Render may spin it down again after its inactivity window.
 
+The GitHub Actions workflow `.github/workflows/alert-scheduler.yml` runs the alert workers: hourly it calls `POST /api/v1/internal/evaluate-alerts` and `POST /api/v1/internal/send-digests`, and once a day at 03:15 UTC it calls `POST /api/v1/internal/cleanup-alerts`. Digests are sent only at the hour each subscriber chose (UTC), stored in the `digest_hour` column. It needs two repository Actions secrets: `RENDER_API_ENDPOINT` and `INTERNAL_API_KEY`, the second holding the same value as the Render env var of that name. Each run logs the counts checked, fired, sent or deleted.
+
 The embedding service remains a separate authenticated service. Its base URL defaults to the current endpoint shown above and can be overridden with `EMBEDDING_API_BASE_URL`. Set the API key only in Render's environment and never in browser code or source control.
 
 ### Render Environment Variables and Secrets
@@ -390,7 +392,7 @@ Set applicable values in the Render service's **Environment** page. Keep secret 
 | `ALERT_BASE_URL`                              | Recommended                            | Public Render URL used to construct alert and confirmation links; defaults to Render's `RENDER_EXTERNAL_URL` when present.                                |
 | `CONFIRMATION_BASE_URL`                       | Optional legacy alias                  | Used only when `ALERT_BASE_URL` and Render's `RENDER_EXTERNAL_URL` are unset.                                                                             |
 | `RESEND_API_KEY`                              | Optional if SMTP is configured         | Secret for the primary alert email provider.                                                                                                              |
-| `RESEND_FROM_ADDRESS`                         | Optional                               | Resend sender identity; defaults to `Pulse AI <onboarding@resend.dev>`.                                                                                   |
+| `RESEND_FROM_ADDRESS`                         | Optional                               | Resend sender identity. Must be an address on a domain verified in Resend, for example `Pulse AI <alerts@jouledynamics.me>`. The `onboarding@resend.dev` test sender can only send to the Resend account email, so visitors would never receive mail (RES-01).                                                                                   |
 | `EMAIL_SMTP_PASSWORD`                         | Optional if Resend is configured       | SMTP app password for fallback email delivery.                                                                                                            |
 | `EMAIL_SMTP_HOST`                             | Optional                               | SMTP host; defaults to `smtp.gmail.com`.                                                                                                                  |
 | `EMAIL_SMTP_PORT`                             | Optional                               | SMTP port; defaults to `587`.                                                                                                                             |

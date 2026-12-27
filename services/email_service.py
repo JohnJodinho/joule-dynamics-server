@@ -32,16 +32,16 @@ _CRITERIA_LABELS = {
 }
 
 _FREQUENCY_DESCRIPTIONS = {
-    "spike": "Checked 4× daily after each data scrape. Max 1 alert per 24 hours.",
-    "rate_change": "Checked 4× daily after each data scrape. Max 1 alert per 24 hours.",
-    "price_threshold": "Checked 4× daily after each data scrape. Max 1 alert per 24 hours.",
-    "availability_change": "Checked 4× daily after each data scrape. Max 1 alert per 24 hours.",
-    "new_listing": "Checked 4× daily after each data scrape. Max 1 alert per 24 hours.",
-    "tracking_removed": "Checked 4× daily after each data scrape. Max 1 alert per 24 hours.",
-    "anomaly": "Checked 4× daily after each data scrape. Max 1 alert per 24 hours.",
-    "volatility": "Checked 4× daily after each data scrape. Max 1 alert per 24 hours.",
-    "trend_reversal": "Checked 4× daily after each data scrape. Max 1 alert per 24 hours.",
-    "digest": "Sent on your chosen schedule (daily or weekly).",
+    "spike": "Checked hourly. Max 1 alert per 24 hours, and only when the value has changed.",
+    "rate_change": "Checked hourly. Max 1 alert per 24 hours, and only when the value has changed.",
+    "price_threshold": "Checked hourly. Max 1 alert per 24 hours, and only when the value has changed.",
+    "availability_change": "Checked hourly. Max 1 alert per 24 hours, and only when the value has changed.",
+    "new_listing": "Checked hourly. Max 1 alert per 24 hours, and only when the value has changed.",
+    "tracking_removed": "Checked hourly. Max 1 alert per 24 hours, and only when the value has changed.",
+    "anomaly": "Checked hourly. Max 1 alert per 24 hours, and only when the value has changed.",
+    "volatility": "Checked hourly. Max 1 alert per 24 hours, and only when the value has changed.",
+    "trend_reversal": "Checked hourly. Max 1 alert per 24 hours, and only when the value has changed.",
+    "digest": "Sent daily or weekly at the hour you chose (UTC).",
 }
 
 
@@ -86,7 +86,7 @@ def build_frequency_description(criteria_type: str, criteria: dict) -> str:
     """Describe expected alert frequency based on criteria type."""
     if criteria_type == "digest":
         freq = criteria.get("frequency", "weekly")
-        return f"Sent {freq}."
+        return f"Sent {freq} at the hour you chose (UTC)."
     return _FREQUENCY_DESCRIPTIONS.get(criteria_type, "Checked periodically.")
 
 
