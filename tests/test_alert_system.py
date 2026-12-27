@@ -326,7 +326,7 @@ class TestFrequencyDescription:
         from services.email_service import build_frequency_description
         for ctype in ("spike", "rate_change", "price_threshold"):
             desc = build_frequency_description(ctype, {})
-            assert "4×" in desc or "4x" in desc.lower()
+            assert "hourly" in desc.lower()
 
     def test_digest_type(self):
         from services.email_service import build_frequency_description

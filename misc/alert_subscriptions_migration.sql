@@ -25,3 +25,15 @@ CREATE INDEX idx_alert_subs_status ON alert_subscriptions(status) WHERE status =
 CREATE INDEX idx_alert_subs_email ON alert_subscriptions(email);
 CREATE INDEX idx_alert_subs_token ON alert_subscriptions(confirmation_token);
 CREATE INDEX idx_alert_subs_unsub ON alert_subscriptions(unsubscribe_token);
+
+-- Phase 5 columns, for a fresh database built from these files.
+ALTER TABLE alert_subscriptions
+    ADD COLUMN IF NOT EXISTS digest_hour SMALLINT
+        CHECK (digest_hour IS NULL OR (digest_hour >= 0 AND digest_hour <= 23)),
+    ADD COLUMN IF NOT EXISTS last_fired_value JSONB,
+    ADD COLUMN IF NOT EXISTS needs_attention BOOLEAN NOT NULL DEFAULT false;
+
+ALTER TABLE alert_subscriptions ENABLE ROW LEVEL SECURITY;
+
+-- Backend code uses service_role for every operation on this table.
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.alert_subscriptions TO service_role;

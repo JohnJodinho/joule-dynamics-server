@@ -1,7 +1,9 @@
 """Background worker: evaluates active alert subscriptions against fresh data.
 
-Reuses existing Supabase RPCs via execute_tool_rpc() — zero duplicated query logic.
-Each evaluator function is a small unit (CC <= 4) dispatched by criteria_type.
+Reuses existing Supabase RPCs via execute_tool_rpc(). Each evaluator reads
+the live RPC return shape proved on 24 Dec 2026 and returns
+(condition_met, alert_body, fired_value). The fired value is stored on the
+subscription so the same data does not fire again (ALR-02).
 """
 
 from datetime import datetime, timezone, timedelta
@@ -20,6 +22,30 @@ def _get_service_client():
     return create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
 
 
+def unwrap_rpc_result(result, list_key=None):
+    """Unwrap a live RPC result into a (rows, summary) pair.
+
+    Live shapes: a summary dict with an items, examples, newly_added or
+    untracked_or_removed list, a plain summary dict, or a bare list.
+    A legacy data key is still accepted so old payloads do not break.
+    """
+    if isinstance(result, list):
+        return result, {}
+    if not isinstance(result, dict):
+        return [], {}
+    if list_key and isinstance(result.get(list_key), list):
+        return result[list_key], result
+    data = result.get("data")
+    if isinstance(data, list):
+        return data, result
+    if isinstance(data, dict):
+        return [data], data
+    for key in ("items", "examples", "newly_added", "untracked_or_removed"):
+        if isinstance(result.get(key), list):
+            return result[key], result
+    return [], result
+
+
 def _is_in_cooldown(sub: dict, cooldown_hours: int = ALERT_COOLDOWN_HOURS) -> bool:
     """Check if subscription is in cooldown window."""
     last_fired = sub.get("last_fired_at")
@@ -29,8 +55,28 @@ def _is_in_cooldown(sub: dict, cooldown_hours: int = ALERT_COOLDOWN_HOURS) -> bo
     return datetime.now(timezone.utc) - fired_dt < timedelta(hours=cooldown_hours)
 
 
-async def _evaluate_spike(criteria: dict) -> tuple[bool, str]:
-    """Check spike condition using get_spike_alerts RPC."""
+def _has_changed(current, stored, criteria: dict) -> bool:
+    """True when the current fired value differs enough from the stored one.
+
+    Numeric values must move by more than the criteria threshold where the
+    criteria carry one (spike threshold_pct, anomaly deviation_threshold).
+    Other values fire on any change. No stored value always counts as changed.
+    """
+    if stored is None:
+        return True
+    if isinstance(current, (int, float)) and not isinstance(current, bool) \
+            and isinstance(stored, (int, float)) and not isinstance(stored, bool):
+        threshold = criteria.get("threshold_pct", criteria.get("deviation_threshold", 0))
+        try:
+            threshold = float(threshold or 0)
+        except (TypeError, ValueError):
+            threshold = 0
+        return abs(float(current) - float(stored)) > threshold
+    return current != stored
+
+
+async def _evaluate_spike(criteria: dict) -> tuple[bool, str, object]:
+    """Check spike condition using get_spike_alerts RPC (live key: items)."""
     market = criteria.get("market")
     threshold = criteria.get("threshold_pct", 25)
     result = await execute_tool_rpc("get_spike_alerts", {
@@ -39,18 +85,24 @@ async def _evaluate_spike(criteria: dict) -> tuple[bool, str]:
         "p_limit": 5,
         "days_param": 1,
     })
-    data = result.get("data", [])
+    data, _summary = unwrap_rpc_result(result, "items")
     if not data:
-        return False, ""
-    names = [f"{r.get('property_name', '?')} ({r.get('pct_change', '?')}%)" for r in data[:5]]
-    body = f"<h3>🔔 Price Spike Alert — {market or 'All Markets'}</h3>"
-    body += f"<p>{len(data)} properties spiked ≥{threshold}%:</p><ul>"
+        return False, "", None
+    names = [
+        f"{r.get('property_name', 'Unknown property')} ({r.get('pct_above_trailing_avg', 'unknown')}%)"
+        for r in data[:5]
+    ]
+    body = f"<h3>Price Spike Alert: {market or 'All Markets'}</h3>"
+    body += f"<p>{len(data)} properties spiked at or above {threshold}%:</p><ul>"
     body += "".join(f"<li>{n}</li>" for n in names) + "</ul>"
-    return True, body
+    pcts = [float(r["pct_above_trailing_avg"]) for r in data
+            if isinstance(r.get("pct_above_trailing_avg"), (int, float))]
+    return True, body, max(pcts) if pcts else len(data)
 
 
-async def _evaluate_rate_change(criteria: dict) -> tuple[bool, str]:
-    """Check rate change condition using get_market_rate_changes RPC."""
+async def _evaluate_rate_change(criteria: dict) -> tuple[bool, str, object]:
+    """Check rate change using get_market_rate_changes (live keys:
+    total_change_events and examples with property_name and pct_change)."""
     market = criteria.get("market")
     direction = criteria.get("direction", "both")
     result = await execute_tool_rpc("get_market_rate_changes", {
@@ -58,113 +110,109 @@ async def _evaluate_rate_change(criteria: dict) -> tuple[bool, str]:
         "p_days": 1,
         "p_limit": 5,
     })
-    data = result.get("data", result)
-    total = data.get("total_changes", 0) if isinstance(data, dict) else 0
-    if total == 0:
-        return False, ""
-
+    examples, data = unwrap_rpc_result(result, "examples")
+    total = data.get("total_change_events", 0)
+    if not total:
+        return False, "", None
     if direction == "up" and not data.get("increases", 0):
-        return False, ""
+        return False, "", None
     if direction == "down" and not data.get("decreases", 0):
-        return False, ""
-
-    body = f"<h3>🔔 Rate Change Alert — {market or 'All Markets'}</h3>"
-    body += f"<p>{total} properties had rate changes in the last scrape cycle.</p>"
-    examples = data.get("examples", [])
+        return False, "", None
+    body = f"<h3>Rate Change Alert: {market or 'All Markets'}</h3>"
+    body += f"<p>{total} rate change events in the last scrape cycle.</p>"
     if examples:
         body += "<ul>"
-        body += "".join(f"<li>{e.get('name', '?')}: {e.get('change', '?')}</li>" for e in examples[:5])
+        body += "".join(
+            f"<li>{e.get('property_name', 'Unknown property')}: "
+            f"{e.get('from_rate', 'unknown')} to {e.get('to_rate', 'unknown')} "
+            f"({e.get('pct_change', 'unknown')}%, {e.get('direction', '')})</li>"
+            for e in examples[:5]
+        )
         body += "</ul>"
-    return True, body
+    value = data.get("avg_abs_pct_change")
+    return True, body, float(value) if isinstance(value, (int, float)) else total
 
 
-async def _evaluate_price_threshold(criteria: dict) -> tuple[bool, str]:
+async def _evaluate_price_threshold(criteria: dict) -> tuple[bool, str, object]:
     """Check price threshold using get_property_snapshot RPC."""
     prop = criteria.get("property_search", "")
     operator = criteria.get("operator", "below")
     value = criteria.get("value", 0)
     result = await execute_tool_rpc("get_property_snapshot", {"p_property_search": prop})
-    data = result.get("data", result)
-
-    if isinstance(data, list) and data:
-        data = data[0]
-    rate = data.get("nightly_rate") or data.get("current_rate")
+    _rows, data = unwrap_rpc_result(result)
+    rate = data.get("nightly_rate")
     if rate is None:
-        return False, ""
-
+        rate = data.get("current_rate")
+    if rate is None:
+        return False, "", None
     rate = float(rate)
     condition_met = (operator == "below" and rate < value) or (operator == "above" and rate > value)
     if not condition_met:
-        return False, ""
-
+        return False, "", None
     name = data.get("property_name", prop)
-    body = f"<h3>🔔 Price Threshold Alert</h3>"
+    body = "<h3>Price Threshold Alert</h3>"
     body += f"<p><strong>{name}</strong> is now at <strong>{rate}/night</strong> "
     body += f"({operator} your threshold of {value}).</p>"
-    return True, body
+    return True, body, rate
 
 
-async def _evaluate_availability(criteria: dict) -> tuple[bool, str]:
+async def _evaluate_availability(criteria: dict) -> tuple[bool, str, object]:
     """Check availability change using get_property_snapshot RPC."""
     prop = criteria.get("property_search", "")
     watch_for = criteria.get("watch_for", "any")
     result = await execute_tool_rpc("get_property_snapshot", {"p_property_search": prop})
-    data = result.get("data", result)
-
-    if isinstance(data, list) and data:
-        data = data[0]
+    _rows, data = unwrap_rpc_result(result)
     is_available = data.get("is_available")
     if is_available is None:
-        return False, ""
-
+        return False, "", None
     if watch_for == "available" and not is_available:
-        return False, ""
+        return False, "", None
     if watch_for == "unavailable" and is_available:
-        return False, ""
-
+        return False, "", None
     status_text = "available" if is_available else "unavailable"
     name = data.get("property_name", prop)
-    body = f"<h3>🔔 Availability Alert</h3>"
+    body = "<h3>Availability Alert</h3>"
     body += f"<p><strong>{name}</strong> is now <strong>{status_text}</strong>.</p>"
-    return True, body
+    return True, body, 1 if is_available else 0
 
 
-async def _evaluate_new_listing(criteria: dict) -> tuple[bool, str]:
-    """Check for new listings using get_recently_changed_tracking RPC."""
+def _filter_market(rows: list, market) -> list:
+    if not market:
+        return rows
+    return [r for r in rows if market.lower() in (r.get("market", "") or "").lower()]
+
+
+async def _evaluate_new_listing(criteria: dict) -> tuple[bool, str, object]:
+    """Check new listings using get_recently_changed_tracking (live key: newly_added)."""
     market = criteria.get("market")
     result = await execute_tool_rpc("get_recently_changed_tracking", {"p_days": 1})
-    data = result.get("data", [])
-    added = [r for r in data if r.get("change_type") == "added"]
-    if market:
-        added = [r for r in added if market.lower() in (r.get("market", "") or "").lower()]
+    added, _summary = unwrap_rpc_result(result, "newly_added")
+    added = _filter_market(added, market)
     if not added:
-        return False, ""
-
-    body = f"<h3>🔔 New Listing Alert — {market or 'All Markets'}</h3>"
+        return False, "", None
+    body = f"<h3>New Listing Alert: {market or 'All Markets'}</h3>"
     body += f"<p>{len(added)} new properties added to tracking:</p><ul>"
-    body += "".join(f"<li>{r.get('property_name', '?')}</li>" for r in added[:5]) + "</ul>"
-    return True, body
+    body += "".join(f"<li>{r.get('property_name', 'Unknown property')}</li>" for r in added[:5]) + "</ul>"
+    return True, body, sorted(r.get("property_name", "") for r in added)
 
 
-async def _evaluate_tracking_removed(criteria: dict) -> tuple[bool, str]:
-    """Check for removed listings using get_recently_changed_tracking RPC."""
+async def _evaluate_tracking_removed(criteria: dict) -> tuple[bool, str, object]:
+    """Check removed listings using get_recently_changed_tracking
+    (live key: untracked_or_removed)."""
     market = criteria.get("market")
     result = await execute_tool_rpc("get_recently_changed_tracking", {"p_days": 1})
-    data = result.get("data", [])
-    removed = [r for r in data if r.get("change_type") == "removed"]
-    if market:
-        removed = [r for r in removed if market.lower() in (r.get("market", "") or "").lower()]
+    removed, _summary = unwrap_rpc_result(result, "untracked_or_removed")
+    removed = _filter_market(removed, market)
     if not removed:
-        return False, ""
-
-    body = f"<h3>🔔 Tracking Removed Alert — {market or 'All Markets'}</h3>"
+        return False, "", None
+    body = f"<h3>Tracking Removed Alert: {market or 'All Markets'}</h3>"
     body += f"<p>{len(removed)} properties removed from tracking:</p><ul>"
-    body += "".join(f"<li>{r.get('property_name', '?')}</li>" for r in removed[:5]) + "</ul>"
-    return True, body
+    body += "".join(f"<li>{r.get('property_name', 'Unknown property')}</li>" for r in removed[:5]) + "</ul>"
+    return True, body, sorted(r.get("property_name", "") for r in removed)
 
 
-async def _evaluate_anomaly(criteria: dict) -> tuple[bool, str]:
-    """Check for pricing anomalies using get_rate_anomaly_report RPC."""
+async def _evaluate_anomaly(criteria: dict) -> tuple[bool, str, object]:
+    """Check pricing anomalies using get_rate_anomaly_report RPC."""
     prop = criteria.get("property_search", "")
     threshold = criteria.get("deviation_threshold", 25)
     result = await execute_tool_rpc("get_rate_anomaly_report", {
@@ -172,22 +220,19 @@ async def _evaluate_anomaly(criteria: dict) -> tuple[bool, str]:
         "p_days": 7,
         "p_deviation_threshold": threshold,
     })
-    data = result.get("data", result)
-    if isinstance(data, list) and data:
-        data = data[0]
-    anomaly_count = data.get("anomaly_count", 0) if isinstance(data, dict) else 0
+    _rows, data = unwrap_rpc_result(result)
+    anomaly_count = data.get("anomaly_count", 0)
     if not anomaly_count:
-        return False, ""
-
+        return False, "", None
     name = data.get("property_name", prop)
-    body = f"<h3>🔔 Pricing Anomaly Alert</h3>"
+    body = "<h3>Pricing Anomaly Alert</h3>"
     body += f"<p><strong>{name}</strong> has {anomaly_count} anomalous pricing events "
-    body += f"(≥{threshold}% deviation from baseline).</p>"
-    return True, body
+    body += f"(at or above {threshold}% deviation from baseline).</p>"
+    return True, body, anomaly_count
 
 
-async def _evaluate_volatility(criteria: dict) -> tuple[bool, str]:
-    """Check volatility ranking using get_most_volatile_properties RPC."""
+async def _evaluate_volatility(criteria: dict) -> tuple[bool, str, object]:
+    """Check volatility ranking using get_most_volatile_properties (live key: items)."""
     market = criteria.get("market")
     top_n = criteria.get("top_n", 5)
     result = await execute_tool_rpc("get_most_volatile_properties", {
@@ -195,46 +240,50 @@ async def _evaluate_volatility(criteria: dict) -> tuple[bool, str]:
         "p_limit": top_n,
         "p_days": 7,
     })
-    data = result.get("data", [])
+    data, _summary = unwrap_rpc_result(result, "items")
     if not data:
-        return False, ""
-
-    body = f"<h3>🔔 Volatility Alert — {market or 'All Markets'}</h3>"
+        return False, "", None
+    body = f"<h3>Volatility Alert: {market or 'All Markets'}</h3>"
     body += f"<p>Top {len(data)} most volatile properties:</p><ul>"
     for r in data[:top_n]:
-        name = r.get("property_name", "?")
-        changes = r.get("change_count", r.get("rate_change_count", "?"))
-        body += f"<li>{name} — {changes} rate changes</li>"
+        name = r.get("property_name", "Unknown property")
+        body += (
+            f"<li>{name}: rate standard deviation {r.get('rate_stddev', 'unknown')}, "
+            f"{r.get('spike_count', 'unknown')} spikes over "
+            f"{r.get('observation_count', 'unknown')} observations</li>"
+        )
     body += "</ul>"
-    return True, body
+    stddevs = [float(r["rate_stddev"]) for r in data
+               if isinstance(r.get("rate_stddev"), (int, float))]
+    return True, body, max(stddevs) if stddevs else len(data)
 
 
-async def _evaluate_trend_reversal(criteria: dict) -> tuple[bool, str]:
-    """Check market trend direction using get_market_trend RPC."""
+async def _evaluate_trend_reversal(criteria: dict) -> tuple[bool, str, object]:
+    """Check market trend using get_market_trend (live shape: one summary dict
+    with early_period_avg, recent_period_avg, pct_change, trend_direction)."""
     market = criteria.get("market")
     watch_for = criteria.get("watch_for", "falling")
     result = await execute_tool_rpc("get_market_trend", {
         "p_market": market,
         "p_days": 14,
     })
-    data = result.get("data", [])
-    if not data or len(data) < 7:
-        return False, ""
-
-    recent_half = data[len(data) // 2:]
-    rates = [float(d.get("avg_rate", 0)) for d in recent_half if d.get("avg_rate")]
-    if len(rates) < 2:
-        return False, ""
-
-    slope = rates[-1] - rates[0]
-    direction = "falling" if slope < 0 else "rising"
+    _rows, data = unwrap_rpc_result(result)
+    properties = data.get("properties_analyzed")
+    if properties is not None and properties < 7:
+        return False, "", None
+    pct_change = data.get("pct_change")
+    early = data.get("early_period_avg")
+    recent = data.get("recent_period_avg")
+    if pct_change is None or early is None or recent is None:
+        return False, "", None
+    direction = "falling" if float(pct_change) < 0 else "rising"
     if direction != watch_for:
-        return False, ""
-
-    body = f"<h3>🔔 Trend Reversal Alert — {market}</h3>"
-    body += f"<p>Market rates are now <strong>{direction}</strong> — "
-    body += f"average moved from {rates[0]:.0f} to {rates[-1]:.0f} over the last 7 days.</p>"
-    return True, body
+        return False, "", None
+    body = f"<h3>Trend Reversal Alert: {market}</h3>"
+    body += f"<p>Market rates are now <strong>{direction}</strong>. "
+    body += f"The average moved from {float(early):.0f} to {float(recent):.0f} "
+    body += f"({float(pct_change):.2f}%) over the period.</p>"
+    return True, body, float(pct_change)
 
 
 _EVALUATORS = {
@@ -250,35 +299,58 @@ _EVALUATORS = {
 }
 
 
+def _update_subscription(client, sub_id, fields: dict) -> None:
+    client.table("alert_subscriptions").update(fields).eq("id", sub_id).execute()
+
+
 async def _evaluate_subscription(sub: dict) -> bool:
-    """Evaluate a single subscription against live data. Returns True if alert was fired."""
+    """Evaluate one subscription against live data. True only if mail was sent."""
     criteria_type = sub["criteria_type"]
     if criteria_type == "digest":
         return False
 
     evaluator = _EVALUATORS.get(criteria_type)
     if not evaluator:
-        logger.warning(f"[evaluator] unknown criteria_type: {criteria_type}")
+        logger.error(
+            f"[evaluator] unknown criteria_type {criteria_type} on subscription {sub['id']}; "
+            "marking needs_attention"
+        )
+        try:
+            _update_subscription(_get_service_client(), sub["id"], {"needs_attention": True})
+        except Exception as exc:
+            logger.error(f"[evaluator] could not mark subscription {sub['id']} needs_attention: {exc}")
+        return False
+
+    criteria = sub["criteria"] or {}
+    condition_met, alert_body, fired_value = await evaluator(criteria)
+    if not condition_met:
+        return False
+
+    if not _has_changed(fired_value, sub.get("last_fired_value"), criteria):
+        logger.info(f"[evaluator] sub {sub['id']} not fired: no change since last alert")
         return False
 
     if _is_in_cooldown(sub):
         logger.info(f"[evaluator] sub {sub['id']} in cooldown, skipping")
         return False
 
-    condition_met, alert_body = await evaluator(sub["criteria"])
-    if not condition_met:
+    summary = build_criteria_summary(criteria_type, criteria)
+    sent = await send_alert_email(sub["email"], summary, alert_body, sub["unsubscribe_token"])
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if not sent:
+        logger.error(
+            f"[evaluator] alert email failed for subscription {sub['id']}; "
+            "last_fired_at left unchanged so the next run retries"
+        )
+        _update_subscription(_get_service_client(), sub["id"], {"last_checked_at": now_iso})
         return False
 
-    summary = build_criteria_summary(criteria_type, sub["criteria"])
-    subject = f"🔔 {summary}"
-    await send_alert_email(sub["email"], subject, alert_body, sub["unsubscribe_token"])
-
-    client = _get_service_client()
-    client.table("alert_subscriptions").update({
-        "last_fired_at": datetime.now(timezone.utc).isoformat(),
-        "last_checked_at": datetime.now(timezone.utc).isoformat(),
-    }).eq("id", sub["id"]).execute()
-
+    _update_subscription(_get_service_client(), sub["id"], {
+        "last_fired_at": now_iso,
+        "last_checked_at": now_iso,
+        "last_fired_value": fired_value,
+        "needs_attention": False,
+    })
     logger.info(f"[evaluator] fired alert for sub {sub['id']}: {criteria_type}")
     return True
 
@@ -289,7 +361,10 @@ async def evaluate_all_active_subscriptions() -> dict:
     try:
         result = (
             client.table("alert_subscriptions")
-            .select("id, email, criteria_type, criteria, unsubscribe_token, last_fired_at")
+            .select(
+                "id, email, criteria_type, criteria, unsubscribe_token, "
+                "last_fired_at, last_fired_value, needs_attention"
+            )
             .eq("status", "active")
             .eq("confirmed", True)
             .execute()
@@ -318,9 +393,7 @@ async def evaluate_all_active_subscriptions() -> dict:
         except Exception as exc:
             logger.error(f"[evaluator] error evaluating sub {sub['id']}: {exc}")
 
-    logger.info(f"[evaluator] done: checked={checked_count}, fired={fired_count}")
-    return {
-        "status": "success",
-        "checked": checked_count,
-        "fired": fired_count,
-    }
+    logger.info(
+        f"[evaluator] run complete: checked={checked_count} fired={fired_count}"
+    )
+    return {"status": "success", "checked": checked_count, "fired": fired_count}
