@@ -6,6 +6,7 @@ served by the shared inference service. Every call sends input_type,
 call without input_type is never sent: embed_texts raises instead.
 """
 
+import json
 import random
 import time
 from functools import lru_cache
@@ -46,6 +47,37 @@ def _request(method, url: str, **kwargs) -> requests.Response:
         time.sleep(delay)
 
     raise RuntimeError("Embedding API request failed after retries")
+
+
+def stored_embedding_dims(value) -> int:
+    """Number of elements in a stored pgvector value.
+
+    PostgREST returns a pgvector column as a JSON string such as
+    "[0.1, 0.2, ...]", not a list, so len() on it measures characters
+    (about 9,521 for a 768-dim vector) and every row looks stale.
+    Parse the string and count its elements instead. Lists and tuples
+    are measured directly. None, an empty value, or anything
+    unparseable measures 0, so it is treated as stale, never as
+    768-dim.
+    """
+    if isinstance(value, (list, tuple)):
+        return len(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return 0
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, list):
+            return len(parsed)
+        body = text.strip("[]{}")
+        try:
+            return len([float(p) for p in body.split(",") if p.strip()])
+        except ValueError:
+            return len(text)
+    return 0
 
 
 @lru_cache(maxsize=1)

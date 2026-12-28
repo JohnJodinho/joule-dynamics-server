@@ -278,6 +278,91 @@ class TestRag03:
         assert stats["updated"] == 1
         assert updated == ["Stale Section"]
 
+    def test_string_vectors_measured_by_elements_at_query_time(
+            self, monkeypatch, caplog):
+        # PostgREST returns a pgvector column as a JSON string, not a
+        # list: about 9,521 chars for a 768-dim vector. len() on the
+        # string measures characters, so every row looked stale and
+        # the query returned no sources. The check must count elements.
+        import json
+        import services.supabase_service as ss
+        rows = [
+            {"section_title": "Good String", "chunk_content": "ok",
+             "similarity": 0.9},
+            {"section_title": "Stale String", "chunk_content": "old",
+             "similarity": 0.8},
+            {"section_title": "Good List", "chunk_content": "ok",
+             "similarity": 0.7},
+            {"section_title": "Stale List", "chunk_content": "old",
+             "similarity": 0.6},
+        ]
+        dims = [
+            {"section_title": "Good String",
+             "embedding": json.dumps([0.123456789] * 768)},
+            {"section_title": "Stale String",
+             "embedding": json.dumps([0.123456789] * 384)},
+            {"section_title": "Good List", "embedding": [0.0] * 768},
+            {"section_title": "Stale List", "embedding": [0.0] * 384},
+        ]
+        fake = _fake_supabase(rows, dims)
+        monkeypatch.setattr(
+            ss, "embed_texts", lambda texts, **kw: np.array([[0.1] * 768]))
+        monkeypatch.setattr(ss, "supabase", fake)
+        with caplog.at_level("WARNING"):
+            found = run(ss.search_methodology_rag("question"))
+        assert [row["section_title"] for row in found] == [
+            "Good String", "Good List"]
+        assert "Stale String" in caplog.text
+        assert "Stale List" in caplog.text
+        assert "384" + "-dim" in caplog.text
+
+    def test_ingest_reembeds_384_dim_string_row(self, monkeypatch):
+        import json
+        import unified_ingest as ui
+        docs = [{"section_title": "Stale Section",
+                 "chunk_content": "content here"}]
+        remote = {"Stale Section": {
+            "id": "x", "section_title": "Stale Section",
+            "chunk_content": "content here",
+            "embedding": json.dumps([0.0] * 384)}}
+        fake = MagicMock()
+        fake.table.return_value.select.return_value.execute.return_value = \
+            SimpleNamespace(data=[remote["Stale Section"]])
+        monkeypatch.setattr(ui, "embed_texts",
+                            lambda texts, **kw: np.array([[0.1] * 768]))
+        monkeypatch.setattr(ui, "_cleanup_remote_orphans", lambda *a: 0)
+        updated = []
+        monkeypatch.setattr(
+            ui, "_update_chunk",
+            lambda *a: updated.append(a[1]) or True)
+        stats = ui.reconcile_real_estate_kb(fake, docs)
+        assert stats["updated"] == 1
+        assert updated == ["Stale Section"]
+
+    def test_ingest_keeps_768_dim_string_row(self, monkeypatch):
+        import json
+        import unified_ingest as ui
+        docs = [{"section_title": "Good Section",
+                 "chunk_content": "content here"}]
+        remote = {"Good Section": {
+            "id": "x", "section_title": "Good Section",
+            "chunk_content": "content here",
+            "embedding": json.dumps([0.0] * 768)}}
+        fake = MagicMock()
+        fake.table.return_value.select.return_value.execute.return_value = \
+            SimpleNamespace(data=[remote["Good Section"]])
+        monkeypatch.setattr(ui, "embed_texts",
+                            lambda texts, **kw: np.array([[0.1] * 768]))
+        monkeypatch.setattr(ui, "_cleanup_remote_orphans", lambda *a: 0)
+        updated = []
+        monkeypatch.setattr(
+            ui, "_update_chunk",
+            lambda *a: updated.append(a[1]) or True)
+        stats = ui.reconcile_real_estate_kb(fake, docs)
+        assert stats["updated"] == 0
+        assert stats["unchanged"] == 1
+        assert updated == []
+
 
 # --- RAG-04: one normalize flag per product ---------------------------------
 
