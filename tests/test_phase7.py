@@ -211,7 +211,10 @@ class TestRag02:
             execute = MagicMock(return_value=result)
             return SimpleNamespace(execute=execute)
 
-        monkeypatch.setattr(ss, "embed_texts", fake_embed)
+        async def fake_aembed(texts, **kwargs):
+            return fake_embed(texts, **kwargs)
+
+        monkeypatch.setattr(ss, "aembed_texts", fake_aembed)
         monkeypatch.setattr(ss, "supabase", fake)
         fake.rpc.side_effect = fake_rpc
         found = run(ss.search_methodology_rag("what do the top cards mean?"))
@@ -223,8 +226,8 @@ class TestRag02:
     def test_retrieval_error_is_logged_not_printed(self, monkeypatch, caplog):
         import services.supabase_service as ss
         monkeypatch.setattr(
-            ss, "embed_texts",
-            MagicMock(side_effect=RuntimeError("embedding down")))
+            ss, "aembed_texts",
+            AsyncMock(side_effect=RuntimeError("embedding down")))
         with caplog.at_level("ERROR"):
             found = run(ss.search_methodology_rag("anything"))
         assert found == []
@@ -248,7 +251,7 @@ class TestRag03:
         ]
         fake = _fake_supabase(rows, dims)
         monkeypatch.setattr(
-            ss, "embed_texts", lambda texts, **kw: np.array([[0.1] * 768]))
+            ss, "aembed_texts", AsyncMock(return_value=np.array([[0.1] * 768])))
         monkeypatch.setattr(ss, "supabase", fake)
         with caplog.at_level("WARNING"):
             found = run(ss.search_methodology_rag("question"))
@@ -306,7 +309,7 @@ class TestRag03:
         ]
         fake = _fake_supabase(rows, dims)
         monkeypatch.setattr(
-            ss, "embed_texts", lambda texts, **kw: np.array([[0.1] * 768]))
+            ss, "aembed_texts", AsyncMock(return_value=np.array([[0.1] * 768])))
         monkeypatch.setattr(ss, "supabase", fake)
         with caplog.at_level("WARNING"):
             found = run(ss.search_methodology_rag("question"))
@@ -380,7 +383,10 @@ class TestRag04:
         fake = MagicMock()
         fake.table.return_value.select.return_value.execute.return_value = \
             SimpleNamespace(data=[])
-        monkeypatch.setattr(ss, "embed_texts", fake_embed)
+        async def fake_aembed(texts, **kwargs):
+            return fake_embed(texts, **kwargs)
+
+        monkeypatch.setattr(ss, "aembed_texts", fake_aembed)
         monkeypatch.setattr(ui, "embed_texts", fake_embed)
         monkeypatch.setattr(ss, "supabase", _fake_supabase([], []))
         monkeypatch.setattr(ui, "_cleanup_remote_orphans", lambda *a: 0)
@@ -406,7 +412,10 @@ class TestRag04:
         fake = MagicMock()
         fake.table.return_value.select.return_value.execute.return_value = \
             SimpleNamespace(data=[])
-        monkeypatch.setattr(ss, "embed_texts", fake_embed)
+        async def fake_aembed(texts, **kwargs):
+            return fake_embed(texts, **kwargs)
+
+        monkeypatch.setattr(ss, "aembed_texts", fake_aembed)
         monkeypatch.setattr(ui, "embed_texts", fake_embed)
         monkeypatch.setattr(ss, "supabase", _fake_supabase([], []))
         monkeypatch.setattr(ui, "_cleanup_remote_orphans", lambda *a: 0)

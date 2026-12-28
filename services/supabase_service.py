@@ -2,7 +2,7 @@ import os
 import re
 from datetime import date as dt_date
 from supabase import create_client, Client
-from services.embedding_service import embed_texts, stored_embedding_dims
+from services.embedding_service import aembed_texts, stored_embedding_dims
 from services.observability import setup_logger
 import config
 from config import SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY
@@ -425,11 +425,13 @@ async def search_methodology_rag(query: str, top_k: int = 3) -> list:
     check), so one stale row cannot poison the answer.
     """
     try:
-        vector = embed_texts(
+        # BE-05: embed off the event loop, so a slow embedding call
+        # cannot stall other chat turns sharing this worker.
+        vector = (await aembed_texts(
             query,
             normalize_embeddings=config.REAL_ESTATE_EMBEDDING_NORMALIZE,
             input_type="query",
-        )[0].tolist()
+        ))[0].tolist()
         res = supabase.rpc(
             "match_re_methodology",
             {

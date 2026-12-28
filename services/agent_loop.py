@@ -473,7 +473,12 @@ _STATIC_TOOLS_MAP = {
 
 
 def _resolve_active_tools(classification: str, user_query: str, messages: list[dict], tool_categories: list[str]) -> list[dict] | None:
-    """Resolve and filter available tools using semantic discovery and category gating."""
+    """Resolve and filter available tools using semantic discovery and category gating.
+
+    BE-05: the PATH_A/BOTH branch embeds the query with a blocking HTTP
+    call. Both async callers run this whole function in the default
+    executor (asyncio.to_thread), so discovery never stalls the loop.
+    """
     if classification in ("PATH_A", "BOTH"):
         discovery_query = user_query
         if len(user_query.strip()) < 25 and len(messages) > 2:
@@ -509,7 +514,10 @@ async def process_chat_message(
             return {"reply": reply, "path_used": classification, "tools_called": [], "suggested_actions": [], "sources": []}
 
         messages, sources = await _build_chat_messages(user_query, session_id, session_context, classification)
-        active_tools = _resolve_active_tools(classification, user_query, messages, tool_categories)
+        active_tools = await asyncio.to_thread(
+            _resolve_active_tools, classification, user_query,
+            messages, tool_categories,
+        )
 
         tool_results: list[dict] = []
         suggested_actions_list: list[str] = []
@@ -558,7 +566,10 @@ async def stream_chat_message(
             return
 
         messages, sources = await _build_chat_messages(user_query, session_id, session_context, classification)
-        active_tools = _resolve_active_tools(classification, user_query, messages, tool_categories)
+        active_tools = await asyncio.to_thread(
+            _resolve_active_tools, classification, user_query,
+            messages, tool_categories,
+        )
 
         tool_results: list[dict] = []
         full_reply_parts: list[str] = []
