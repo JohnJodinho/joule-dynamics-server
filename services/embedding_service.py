@@ -6,10 +6,11 @@ served by the shared inference service. Every call sends input_type,
 call without input_type is never sent: embed_texts raises instead.
 """
 
+import asyncio
 import json
 import random
 import time
-from functools import lru_cache
+from functools import partial
 from typing import Sequence
 
 import numpy as np
@@ -21,6 +22,14 @@ from config import EMBEDDING_API_BASE_URL, EMBEDDING_MODEL_API_KEY
 # so callers must stay inside the limit. The client enforces it here.
 _MAX_INPUT_CHARS = 2048
 _VALID_INPUT_TYPES = ("query", "document")
+# BE-02 timeout: every Groq call is capped at 30 seconds, and the same
+# budget bounds embedding calls (BE-05), so a hung upstream cannot hold
+# a worker past 35 seconds.
+EMBEDDING_REQUEST_TIMEOUT_SECONDS = 30
+# BE-05: model info is cached for one hour, not forever. The Space can
+# gain or lose a model alias, and a permanent cache would never notice.
+_MODEL_INFO_TTL_SECONDS = 3600
+_model_info_cache: dict = {"value": None, "fetched_at": 0.0}
 
 _session = requests.Session()
 _session.headers.update({
@@ -30,6 +39,7 @@ _session.headers.update({
 
 
 def _request(method, url: str, **kwargs) -> requests.Response:
+    kwargs.setdefault("timeout", EMBEDDING_REQUEST_TIMEOUT_SECONDS)
     for attempt in range(3):
         response = method(url, **kwargs)
         if response.status_code not in {429, 503, 504}:
@@ -80,21 +90,65 @@ def stored_embedding_dims(value) -> int:
     return 0
 
 
-@lru_cache(maxsize=1)
 def _model_info() -> dict:
+    """Model record for the configured alias, cached for one hour (BE-05).
+
+    Returns the cached record while it is younger than the TTL, so a
+    burst of chat turns makes one models call an hour at most. A
+    missing key or an alias the Space does not expose still raises.
+    """
+    now = time.monotonic()
+    cached = _model_info_cache["value"]
+    if cached is not None and now - _model_info_cache["fetched_at"] < _MODEL_INFO_TTL_SECONDS:
+        return cached
     if not EMBEDDING_MODEL_API_KEY:
         raise RuntimeError("EMBEDDING_MODEL_API_KEY is not configured")
 
     response = _request(
         _session.get,
         f"{EMBEDDING_API_BASE_URL}/v1/models",
-        timeout=10,
+        timeout=EMBEDDING_REQUEST_TIMEOUT_SECONDS,
     )
     models = response.json().get("data", [])
     for model in models:
         if model.get("alias") == config.EMBEDDING_MODEL_ALIAS:
+            _model_info_cache["value"] = model
+            _model_info_cache["fetched_at"] = now
             return model
     raise RuntimeError(f"Embedding API does not expose model {config.EMBEDDING_MODEL_ALIAS}")
+
+
+def _clear_model_info_cache() -> None:
+    """Drops the cached model record, so the next call re-fetches it."""
+    _model_info_cache["value"] = None
+    _model_info_cache["fetched_at"] = 0.0
+
+
+# Existing callers and tests clear the cache through this name.
+_model_info.cache_clear = _clear_model_info_cache
+
+
+async def aembed_texts(
+    texts: str | Sequence[str],
+    normalize_embeddings: bool = True,
+    input_type: str | None = None,
+) -> np.ndarray:
+    """Async wrapper for embed_texts (BE-05).
+
+    Runs the blocking HTTP call in the default executor, so an async
+    caller never stalls the event loop while the embedding service
+    answers. Same arguments and return value as embed_texts.
+    """
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(
+        None,
+        partial(
+            embed_texts,
+            texts,
+            normalize_embeddings=normalize_embeddings,
+            input_type=input_type,
+        ),
+    )
 
 
 def embed_texts(
@@ -142,7 +196,7 @@ def embed_texts(
                 "normalize_embeddings": normalize_embeddings,
                 "input_type": input_type,
             },
-            timeout=10,
+            timeout=EMBEDDING_REQUEST_TIMEOUT_SECONDS,
         )
         result = response.json()
         if result.get("model") != config.EMBEDDING_MODEL_ALIAS or result.get("dimensions") != dimensions:
