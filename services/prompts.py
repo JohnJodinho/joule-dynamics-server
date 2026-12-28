@@ -2,6 +2,17 @@
 Prompt definitions and dynamic prompt composer for the Joule Dynamics Real Estate Intelligence Layer.
 """
 
+# FE-25: the one Pulse greeting, from the backend everywhere. The fixed
+# GREETING reply in agent_loop.py, the session issuance response and the
+# widget's opening message all use this constant, so the name and the
+# wording can never drift apart again. The widget holds no greeting of
+# its own.
+PULSE_GREETING = (
+    "Hello! I'm Pulse AI, a Real Estate Intelligence Assistant for Joule Dynamics. "
+    "I can help you analyze rate spikes, market trends, pricing volatility, and availability "
+    "data across our tracked markets. How can I assist you today?"
+)
+
 ROUTER_PROMPT = """You are the classification router for the Joule Dynamics Real Estate Intelligence Layer.
 Analyze the user's latest query in the context of the ongoing conversation and classify it into EXACTLY ONE of seven classifications:
 

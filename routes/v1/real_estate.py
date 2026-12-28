@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 
 from services.groq_service import process_chat_message, stream_chat_message
 from services.groq_client import is_structural_error
+from services.prompts import PULSE_GREETING
 from services.rate_limiter import get_client_ip, limiter
 from services.session import (
     get_history,
@@ -199,7 +200,9 @@ async def create_session(request: Request, response: Response):
         samesite="none",
         path="/api/v1/real-estate",
     )
-    return {"session_id": token}
+    # FE-25: the session carries the one backend greeting, so the widget
+    # opens with the backend's own words instead of a hard coded copy.
+    return {"session_id": token, "greeting": PULSE_GREETING}
 
 
 @router.get(
@@ -243,7 +246,9 @@ async def get_session_history(
             retryable=False,
             http_status=status.HTTP_404_NOT_FOUND,
         )
-    return {"session_id": raw_id, "messages": get_history(raw_id)}
+    # FE-25: the greeting rides along so a stored session with no turns
+    # yet still opens with the backend's greeting, not a widget copy.
+    return {"session_id": raw_id, "messages": get_history(raw_id), "greeting": PULSE_GREETING}
 
 
 @router.post(
