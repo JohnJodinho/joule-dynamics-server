@@ -486,6 +486,26 @@ async def _build_chat_messages(user_query: str, session_id: str, session_context
                 "used in your answer.\n" + delimited
             ),
         })
+    # FE-09: the user picked a property in the chart (or the filter).
+    # When the question is about one property, answer for this one first
+    # and use its id in the property tools, instead of asking which one.
+    # The id and name come from the page, not from the model, so they are
+    # stated here as fact, not as model output.
+    selected_id = session_context.get("selected_property_id")
+    if selected_id:
+        selected_name = session_context.get("selected_property_name") or selected_id
+        messages.append({
+            "role": "system",
+            "content": (
+                f"The user has selected the property '{selected_name}' "
+                f"(id {selected_id}) in the chart. If the question is "
+                "about one property, answer for this property first and "
+                "pass its id to the property tools "
+                "(get_property_detail, get_property_snapshot, "
+                "get_property_rate_changes). Do not ask which property "
+                "the user means when this one is selected."
+            ),
+        })
     return messages, sources
 
 
