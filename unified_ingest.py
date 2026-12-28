@@ -21,7 +21,7 @@ import os
 import uuid
 from pathlib import Path
 
-from services.embedding_service import embed_texts
+from services.embedding_service import embed_texts, stored_embedding_dims
 from supabase import create_client, Client
 import config
 from config import SUPABASE_SERVICE_ROLE_KEY, SUPABASE_URL
@@ -175,11 +175,14 @@ def reconcile_real_estate_kb(supabase: Client, methodology_docs: list, force_ree
         else:
             # RAG-03 ingest-time size check: a stored vector that is not
             # 768-dim is stale from the old model, so re-embed the row.
-            stored = remote_row.get("embedding") or []
-            if stored and len(stored) != config.EMBEDDING_DIMENSIONS:
+            # PostgREST returns the vector as a string; count elements,
+            # not characters, so a 768-dim string is not mistaken for
+            # stale. A missing or empty stored vector also re-embeds.
+            dims = stored_embedding_dims(remote_row.get("embedding"))
+            if dims != config.EMBEDDING_DIMENSIONS:
                 logger.warning(
                     "Stored vector for '%s' is %s-dim, re-embedding at %s dims",
-                    title, len(stored), config.EMBEDDING_DIMENSIONS)
+                    title, dims, config.EMBEDDING_DIMENSIONS)
                 changed_docs.append((doc, "updated"))
             else:
                 stats["unchanged"] += 1

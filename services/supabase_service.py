@@ -2,7 +2,7 @@ import os
 import re
 from datetime import date as dt_date
 from supabase import create_client, Client
-from services.embedding_service import embed_texts
+from services.embedding_service import embed_texts, stored_embedding_dims
 from services.observability import setup_logger
 import config
 from config import SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY
@@ -458,7 +458,7 @@ async def search_methodology_rag(query: str, top_k: int = 3) -> list:
                 "section_title",
                 [row["section_title"] for row in results]).execute()
         stored_dims = {
-            row["section_title"]: len(row.get("embedding") or [])
+            row["section_title"]: stored_embedding_dims(row.get("embedding"))
             for row in (check.data or [])
         }
     except Exception as e:
