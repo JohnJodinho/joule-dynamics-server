@@ -22,7 +22,7 @@ from services.groq_client import (
 )
 from services.market_registry import market_registry
 from services.observability import setup_logger
-from services.prompts import build_system_prompt
+from services.prompts import PULSE_GREETING, build_system_prompt
 from services.query_router import classify_query
 from services.session import append_message, get_context_window
 from services.stream_utils import (
@@ -86,11 +86,10 @@ _REPLY_OUT_OF_SCOPE = (
     "I apologize, but I am currently scoped exclusively to the Real Estate Rate Monitor. "
     "I cannot assist with topics outside real estate data."
 )
-_REPLY_GREETING = (
-    "Hello! I'm Pulse AI, a Real Estate Intelligence Assistant for Joule Dynamics. "
-    "I can help you analyze rate spikes, market trends, pricing volatility, and availability "
-    "data across our tracked markets. How can I assist you today?"
-)
+# FE-25: the greeting reply is the one canonical backend greeting
+# (PULSE_GREETING in services/prompts.py), the same text the session
+# endpoints return and the widget opens with.
+_REPLY_GREETING = PULSE_GREETING
 _REPLY_FALLBACK = (
     "I was unable to retrieve the data needed to answer your question. "
     "Please try rephrasing, or ask 'What markets do you track?' to see all available options."
