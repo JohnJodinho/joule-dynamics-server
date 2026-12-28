@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import time
 from typing import AsyncIterator
@@ -48,6 +49,11 @@ from services.tools import (
 logger = setup_logger(__name__)
 
 MAX_TOOL_ROUNDS = 3
+
+# BE-06: recovered tool calls get a counter id, not a time based one,
+# so the id is stable for the same turn instead of depending on the
+# clock. The counter is per process; ids are unique within a turn.
+_recovery_counter = itertools.count(1)
 
 _TERMINAL_TOOLS = frozenset({
     "suggest_actions",
@@ -110,7 +116,7 @@ async def _recover_failed_generation(exc: Exception, messages: list[dict], tool_
     tool_result = await execute_tool_by_name(fn, fn_args)
     tool_results.append({"tool": fn, "args": fn_args})
     messages.append({
-        "tool_call_id": f"recov_{int(time.time())}",
+        "tool_call_id": f"recov_{next(_recovery_counter)}",
         "role": "tool",
         "name": fn,
         # SEC-05: tool output is data, not instructions. The delimiters
@@ -134,6 +140,8 @@ async def _call_retrieval_model(messages: list[dict], active_tools: list, round_
                 tool_choice="auto",
                 max_tokens=3500,
                 temperature=0.2,
+                seed=42,
+                top_p=0.9,
             )
             return res.choices[0].message
         except Exception as exc:
@@ -267,6 +275,8 @@ async def _synthesize_markdown(messages: list[dict], directive: dict | None = No
                 tools=None,
                 max_tokens=3500,
                 temperature=0.2,
+                seed=42,
+                top_p=0.9,
             )
             raw = res.choices[0].message.content or ""
             cleaned = strip_internal_model_markers(raw)
@@ -287,6 +297,8 @@ async def _synthesize_markdown(messages: list[dict], directive: dict | None = No
                             tools=None,
                             max_tokens=3500,
                             temperature=0.2,
+                            seed=42,
+                            top_p=0.9,
                         )
                         raw = res.choices[0].message.content or ""
                         cleaned = strip_internal_model_markers(raw)
@@ -351,6 +363,10 @@ async def _stream_synthesis(synth_messages: list[dict], loop: asyncio.AbstractEv
                     model=m,
                     messages=synth_messages,
                     temperature=0.2,
+                    # BE-06: same seed and top_p as the non-streaming
+                    # synthesis path, so streamed turns are deterministic.
+                    seed=42,
+                    top_p=0.9,
                     max_tokens=3500,
                     stream=True,
                 ),

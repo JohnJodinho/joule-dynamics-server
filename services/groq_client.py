@@ -3,7 +3,6 @@ Groq SDK singleton, model constants, and retry-aware API wrapper.
 """
 
 import asyncio
-import random
 import time
 import json
 from typing import Any
@@ -72,12 +71,20 @@ async def groq_call(
     max_retries: int = 3,
     base_delay: float = 1.0,
     response_format: dict = None,
+    seed: int | None = None,
+    top_p: float | None = None,
 ):
     """
-    Async Groq completion call with exponential backoff and jitter.
+    Async Groq completion call with deterministic exponential backoff.
     Raises immediately on structural 400 errors without retrying, and
     raises TimeoutError without retrying when the 30 second call
     timeout (BE-02) fires, so the route can answer with a 504.
+
+    BE-06 determinism: callers pass seed and top_p (router and action
+    resolver use seed 42 and top_p 1.0; retrieval and synthesis use
+    seed 42 and top_p 0.9), so the same question returns the same tool
+    calls. Retries use a fixed exponential backoff with no random
+    jitter, so the measured path has no jitter to account for.
     """
     last_exc = None
 
@@ -89,6 +96,10 @@ async def groq_call(
                 temperature=temperature,
                 max_tokens=max_tokens,
             )
+            if seed is not None:
+                kwargs["seed"] = seed
+            if top_p is not None:
+                kwargs["top_p"] = top_p
             if tools:
                 kwargs["tools"] = tools
                 kwargs["tool_choice"] = tool_choice
@@ -141,7 +152,9 @@ async def groq_call(
             if is_structural_error(exc):
                 raise
             if is_retryable_error(exc):
-                delay = (base_delay * (2 ** attempt)) + random.uniform(0, 0.5)
+                # BE-06: fixed exponential backoff, no random jitter,
+                # so retries are deterministic on the measured path.
+                delay = base_delay * (2 ** attempt)
                 logger.warning(
                     f"[groq_call] {model} attempt {attempt + 1}/{max_retries} "
                     f"retrying in {delay:.1f}s. Error: {exc}"

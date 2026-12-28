@@ -61,6 +61,8 @@ async def resolve_suggested_actions(user_query: str, assistant_reply: str) -> li
                 tool_choice={"type": "function", "function": {"name": "suggest_actions"}},
                 max_tokens=500,
                 temperature=0.0,
+                seed=42,
+                top_p=1.0,
             )
             actions = _extract_suggested_actions_from_response(res)
             if actions:

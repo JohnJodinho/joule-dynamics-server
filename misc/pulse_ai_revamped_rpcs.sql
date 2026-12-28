@@ -474,12 +474,25 @@ BEGIN
   END IF;
 
   -- Total observations in window
-  SELECT COUNT(*), ROUND(AVG(nightly_rate)::numeric, 2)
-  INTO v_total_readings, v_trailing_avg
+  SELECT COUNT(*)
+  INTO v_total_readings
   FROM public.rate_history
   WHERE property_id = v_property_id
     AND created_at >= NOW() - (p_days || ' days')::interval
     AND nightly_rate IS NOT NULL;
+
+  -- Phase 12, DAT-05: the baseline is the dashboard's trailing
+  -- average, the latest v_rate_volatility row for the property, not
+  -- a separate average over raw rate_history rows. Pulse and the
+  -- dashboard now agree on the same property. NULL when the view has
+  -- no trailing average for the property (fewer than 3 days of
+  -- data), exactly as the dashboard shows it.
+  SELECT ROUND(trailing_avg_rate::numeric, 2)
+  INTO v_trailing_avg
+  FROM public.v_rate_volatility
+  WHERE property_id = v_property_id
+  ORDER BY recorded_at DESC
+  LIMIT 1;
 
   -- Anomalous rows (join on v.id = rh.id)
   SELECT COUNT(*)

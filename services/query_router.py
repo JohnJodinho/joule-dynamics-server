@@ -119,6 +119,8 @@ async def classify_query(
                 messages=messages,
                 max_tokens=1500,
                 temperature=0.0,
+                seed=42,
+                top_p=1.0,
             )
             raw = res.choices[0].message.content or "{}"
             data = extract_json_from_text(raw)
