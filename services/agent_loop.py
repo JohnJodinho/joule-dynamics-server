@@ -149,12 +149,23 @@ async def _execute_tool_calls(tool_calls: list, messages: list[dict], tool_resul
     for tc in tool_calls:
         fn = tc.function.name
         args = parse_tool_args(tc.function.arguments)
-        logger.info(f"[agent_loop] executing tool={fn} args={args}")
+        # OBS-01: tool name and latency for every tool call.
+        started = time.monotonic()
+        status = "ok"
         try:
             result = await execute_tool_by_name(fn, args)
         except Exception as exc:
+            status = "error"
             logger.warning(f"[agent_loop] tool {fn} failed: {exc}")
             result = {"status": "error", "message": f"Tool '{fn}' failed: {exc}"}
+        latency_ms = (time.monotonic() - started) * 1000
+        logger.info(
+            f"[agent_loop] tool={fn} {status} latency_ms={latency_ms:.0f}",
+            extra={"details": {
+                "tool": fn, "latency_ms": round(latency_ms, 1),
+                "status": status,
+            }},
+        )
         tool_results.append({"tool": fn, "args": args})
         messages.append({
             "tool_call_id": tc.id,
@@ -178,11 +189,23 @@ async def _execute_streaming_tool_calls(
         fn = tc.function.name
         args = parse_tool_args(tc.function.arguments)
         yield {"type": "tool_call", "tool": fn, "args": args}
+        # OBS-01: tool name and latency for every tool call.
+        started = time.monotonic()
+        status = "ok"
         try:
             result = await execute_tool_by_name(fn, args)
         except Exception as exc:
+            status = "error"
             logger.warning(f"[agent_loop] tool {fn} failed: {exc}")
             result = {"status": "error", "message": f"Tool '{fn}' failed: {exc}"}
+        latency_ms = (time.monotonic() - started) * 1000
+        logger.info(
+            f"[agent_loop] tool={fn} {status} latency_ms={latency_ms:.0f}",
+            extra={"details": {
+                "tool": fn, "latency_ms": round(latency_ms, 1),
+                "status": status,
+            }},
+        )
         tool_results.append({"tool": fn, "args": args})
         messages.append({
             "tool_call_id": tc.id,

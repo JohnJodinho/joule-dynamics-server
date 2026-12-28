@@ -96,6 +96,7 @@ async def groq_call(
                 kwargs["response_format"] = response_format
 
             loop = asyncio.get_event_loop()
+            started = time.monotonic()
             result = await asyncio.wait_for(
                 loop.run_in_executor(
                     None,
@@ -103,11 +104,34 @@ async def groq_call(
                 ),
                 timeout=GROQ_CALL_TIMEOUT_SECONDS,
             )
+            # OBS-01: token usage, latency and model for every Groq call.
+            latency_ms = (time.monotonic() - started) * 1000
+            usage = getattr(result, "usage", None)
+            logger.info(
+                f"[groq_call] model={model} ok "
+                f"latency_ms={latency_ms:.0f}",
+                extra={"details": {
+                    "model": model,
+                    "latency_ms": round(latency_ms, 1),
+                    "prompt_tokens": getattr(
+                        usage, "prompt_tokens", None),
+                    "completion_tokens": getattr(
+                        usage, "completion_tokens", None),
+                    "total_tokens": getattr(
+                        usage, "total_tokens", None),
+                    "tools": bool(tools),
+                }},
+            )
             return result
 
         except asyncio.TimeoutError:
             logger.warning(
-                f"[groq_call] {model} timed out after {GROQ_CALL_TIMEOUT_SECONDS}s; not retrying"
+                f"[groq_call] {model} timed out after {GROQ_CALL_TIMEOUT_SECONDS}s; not retrying",
+                extra={"details": {
+                    "model": model,
+                    "latency_ms": GROQ_CALL_TIMEOUT_SECONDS * 1000,
+                    "status": "timeout",
+                }},
             )
             raise TimeoutError(
                 f"groq_call: model={model} timed out after {GROQ_CALL_TIMEOUT_SECONDS}s"

@@ -84,6 +84,17 @@ SUPABASE_SERVICE_ROLE_KEY = os.environ.get(
     "SUPABASE_SERVICE_ROLE_KEY", os.environ.get("SUPABASE_KEY", "")
 )
 INTERNAL_API_KEY = os.environ.get("INTERNAL_API_KEY", "")
+
+# SEC-06: second barrier for the internal worker endpoints. Comma
+# separated list of caller IPs or CIDR blocks allowed to call them,
+# in addition to the X-Internal-Key header. Empty means no IP check:
+# the GitHub Actions runner IPs change on every run and cannot be
+# listed, so the header stays the only barrier until a list is set.
+INTERNAL_ALLOWED_IPS = [
+    entry.strip()
+    for entry in os.environ.get("INTERNAL_ALLOWED_IPS", "").split(",")
+    if entry.strip()
+]
 SESSION_SIGNING_KEY = os.environ.get("SESSION_SIGNING_KEY", "")
 ALLOWED_ORIGINS = [
     origin.strip()
