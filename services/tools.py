@@ -200,7 +200,9 @@ def _rank_candidate_tools(
     )[0]
     candidate_vecs = tool_vectors[candidate_indices]
     sims = candidate_vecs @ q_vec
-    ranked_local_indices = np.argsort(sims)[::-1][:top_k]
+    # BE-06: stable descending sort; ties keep candidate index order,
+    # so the same question returns the same tool ranking every time.
+    ranked_local_indices = np.argsort(-sims, kind="stable")[:top_k]
     return [
         TOOL_REGISTRY[candidate_indices[local_idx]]["schema"]
         for local_idx in ranked_local_indices

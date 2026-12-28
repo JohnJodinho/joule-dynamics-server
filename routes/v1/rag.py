@@ -114,7 +114,9 @@ def _retrieve(question: str, top_k: int = 3) -> list:
         input_type="query",
     )[0]
     sims = kb @ q_emb
-    top_idx = sims.argsort()[::-1][:top_k]
+    # BE-06: stable descending sort; ties keep doc index order, so the
+    # same question returns the same ranking every time.
+    top_idx = (-sims).argsort(kind="stable")[:top_k]
     results = []
     for i in top_idx:
         similarity = float(sims[i])
@@ -139,6 +141,9 @@ def _ask_groq(question: str, context: str, model: str = _AMARA_PRIMARY_MODEL) ->
             {"role": "user", "content": question},
         ],
         temperature=0.2,
+        # BE-06: same seed and top_p as the real-estate synthesis path.
+        seed=42,
+        top_p=0.9,
         max_tokens=300,
     )
     return resp.choices[0].message.content

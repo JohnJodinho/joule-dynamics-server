@@ -8,7 +8,6 @@ call without input_type is never sent: embed_texts raises instead.
 
 import asyncio
 import json
-import random
 import time
 from functools import partial
 from typing import Sequence
@@ -50,10 +49,11 @@ def _request(method, url: str, **kwargs) -> requests.Response:
 
         retry_after = response.headers.get("Retry-After")
         try:
-            delay = min(float(retry_after), 30.0) if retry_after else 0.5 * \
-                (2 ** attempt) + random.uniform(0, 0.25)
+            # BE-06: fixed backoff, no random jitter, so retries are
+            # deterministic on the measured path.
+            delay = min(float(retry_after), 30.0) if retry_after else 0.5 * (2 ** attempt)
         except ValueError:
-            delay = 0.5 * (2 ** attempt) + random.uniform(0, 0.25)
+            delay = 0.5 * (2 ** attempt)
         time.sleep(delay)
 
     raise RuntimeError("Embedding API request failed after retries")
