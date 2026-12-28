@@ -177,7 +177,7 @@ async def send_subscription_active_email(
     criteria: dict,
     unsubscribe_token: str,
 ) -> bool:
-    """Send 'subscription active' email with alert template preview and frequency."""
+    """Send 'subscription active' email with the subscription summary and frequency."""
     summary = build_criteria_summary(criteria_type, criteria)
     frequency = build_frequency_description(criteria_type, criteria)
     unsub_url = f"{ALERT_BASE_URL}/api/v1/alerts/unsubscribe?token={unsubscribe_token}"
@@ -194,14 +194,6 @@ async def send_subscription_active_email(
 
         <h3 style="color: #4361ee;">How Often You'll Hear From Us</h3>
         <p>{frequency}</p>
-
-        <h3 style="color: #4361ee;">What Alert Emails Look Like</h3>
-        <div style="background: #fff8e1; border: 1px solid #ffe082; padding: 16px; margin: 8px 0; border-radius: 4px;">
-            <p style="font-size: 13px; color: #666;"><em>Sample alert preview:</em></p>
-            <p><strong>🔔 {summary}</strong></p>
-            <p>Example: "2 properties triggered this alert — Property A rate changed from $120 to $155/night (+29.2%), Property B..."</p>
-            <p style="font-size: 12px;"><a href="#">View in Dashboard</a> · <a href="#">Unsubscribe</a></p>
-        </div>
 
         <hr style="border: none; border-top: 1px solid #eee; margin: 24px 0;">
         <p style="color: #999; font-size: 12px;">

@@ -250,7 +250,9 @@ DROP FUNCTION IF EXISTS public.get_property_rate_changes(text, integer, integer,
 
 CREATE OR REPLACE FUNCTION public.get_property_rate_changes(
   property_search text,
-  days_param integer DEFAULT 14,
+  -- DAT-08: the rate changes window is 7 days, from the window table in
+  -- backend/config.py (RATE_WINDOW_DAYS["rate_changes"]).
+  days_param integer DEFAULT 7,
   compare_window_days integer DEFAULT 1,
   start_date date DEFAULT NULL::date,
   end_date date DEFAULT NULL::date,
@@ -1173,3 +1175,148 @@ AS $function$
 $function$;
 
 GRANT EXECUTE ON FUNCTION public.get_property_detail(text, integer) TO anon, authenticated, service_role;
+
+
+-- ============================================================================
+-- DAT-13: functions that exist live but were missing from this shipped file.
+-- Added with their live definitions (28 Dec 2026) so a redeploy from this
+-- file alone keeps every function the code calls. get_properties_by_filter
+-- and get_property_rate_history are not called by any code today; they are
+-- kept rather than deleted from the live project because an unknown caller
+-- (notebook, scraper repo) may use them. get_market_rate_changes is a live
+-- Pulse tool. The methodology RAG threshold lives in one place,
+-- backend/config.py METHODOLOGY_RAG_THRESHOLD (0.5), matching the
+-- match_re_methodology SQL default; the Python call passes the config value.
+-- ============================================================================
+
+-- get_properties_by_filter
+DROP FUNCTION IF EXISTS public.get_properties_by_filter(text, text, boolean, integer);
+
+CREATE OR REPLACE FUNCTION public.get_properties_by_filter(p_market text DEFAULT NULL::text, p_platform text DEFAULT NULL::text, p_available boolean DEFAULT NULL::boolean, p_bedrooms integer DEFAULT NULL::integer)
+ RETURNS TABLE(property_id uuid, property_name character varying, market character varying, platform character varying, bedrooms integer, avg_rating numeric, review_count integer, nightly_rate numeric, pct_above_trailing_avg numeric, is_available boolean, recorded_at timestamp with time zone)
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+AS $function$
+    SELECT DISTINCT ON (property_id)
+        property_id,
+        property_name,
+        market,
+        platform,
+        bedrooms,
+        avg_rating,
+        review_count,
+        nightly_rate,
+        pct_above_trailing_avg,
+        is_available,
+        recorded_at
+    FROM public.v_rate_volatility
+    WHERE (p_market IS NULL OR LOWER(market) = LOWER(p_market))
+      AND (p_platform IS NULL OR LOWER(platform) = LOWER(p_platform))
+      AND (p_available IS NULL OR is_available = p_available)
+      AND (p_bedrooms IS NULL OR bedrooms = p_bedrooms)
+    ORDER BY property_id, recorded_at DESC;
+$function$;
+
+GRANT EXECUTE ON FUNCTION public.get_properties_by_filter(text, text, boolean, integer) TO anon, authenticated, service_role;
+
+-- get_property_rate_history
+DROP FUNCTION IF EXISTS public.get_property_rate_history(text, integer);
+
+CREATE OR REPLACE FUNCTION public.get_property_rate_history(property_search text, days_param integer DEFAULT 30)
+ RETURNS TABLE(property_id uuid, property_name character varying, market character varying, stay_date timestamp with time zone, nightly_rate numeric, trailing_avg_rate numeric, pct_above_trailing_avg numeric, is_available boolean)
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+AS $function$
+    SELECT
+        property_id,
+        property_name,
+        market,
+        stay_date,
+        nightly_rate,
+        trailing_avg_rate,
+        pct_above_trailing_avg,
+        is_available
+    FROM public.v_rate_volatility
+    WHERE (property_id::TEXT = property_search OR LOWER(property_name) LIKE '%' || LOWER(property_search) || '%')
+      AND stay_date >= (NOW() - (days_param || ' days')::INTERVAL)
+    ORDER BY stay_date ASC;
+$function$;
+
+GRANT EXECUTE ON FUNCTION public.get_property_rate_history(text, integer) TO anon, authenticated, service_role;
+
+-- get_market_rate_changes
+-- DAT-08: p_days default 7 is the rate changes window from the window
+-- table in backend/config.py (RATE_WINDOW_DAYS["rate_changes"]).
+DROP FUNCTION IF EXISTS public.get_market_rate_changes(text, integer, integer);
+
+CREATE OR REPLACE FUNCTION public.get_market_rate_changes(p_market text DEFAULT NULL::text, p_days integer DEFAULT 7, p_limit integer DEFAULT 5)
+ RETURNS json
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+AS $function$
+  WITH raw_changes AS (
+    SELECT
+      rh.property_id,
+      p.name            AS property_name,
+      p.market,
+      p.platform,
+      rh.nightly_rate   AS to_rate,
+      rh.created_at     AS changed_at,
+      prev.nightly_rate AS from_rate,
+      ROUND(
+        ((rh.nightly_rate - prev.nightly_rate) / NULLIF(prev.nightly_rate, 0) * 100)::numeric,
+        2
+      ) AS pct_change
+    FROM public.rate_history rh
+    JOIN public.properties p ON p.id = rh.property_id
+    CROSS JOIN LATERAL (
+      SELECT rh2.nightly_rate
+      FROM public.rate_history rh2
+      WHERE rh2.property_id = rh.property_id
+        AND rh2.created_at  < rh.created_at
+        AND rh2.nightly_rate IS NOT NULL
+      ORDER BY rh2.created_at DESC
+      LIMIT 1
+    ) prev
+    WHERE (
+      p_market IS NULL
+      OR LOWER(p.market) = LOWER(p_market)
+      OR (LOWER(p_market) IN ('nigeria', 'nigeria (all)', 'ng') AND LOWER(p.market) IN ('abuja', 'lagos'))
+    )
+      AND rh.created_at >= NOW() - (p_days || ' days')::interval
+      AND rh.nightly_rate IS NOT NULL
+      AND prev.nightly_rate IS NOT NULL
+      AND rh.nightly_rate != prev.nightly_rate
+      AND (p.is_active = true OR p.is_active IS NULL)
+  )
+  SELECT json_build_object(
+    'status',                   'success',
+    'market_filter',            p_market,
+    'period_days',              p_days,
+    'properties_with_changes',  COUNT(DISTINCT property_id),
+    'total_change_events',      COUNT(*),
+    'increases',                COUNT(*) FILTER (WHERE pct_change > 0),
+    'decreases',                COUNT(*) FILTER (WHERE pct_change < 0),
+    'avg_abs_pct_change',       ROUND(AVG(ABS(pct_change))::numeric, 2),
+    'examples', (
+      SELECT json_agg(ex)
+      FROM (
+        SELECT json_build_object(
+          'property_name', property_name,
+          'market',        market,
+          'platform',      platform,
+          'from_rate',     from_rate,
+          'to_rate',       to_rate,
+          'pct_change',    pct_change,
+          'direction',     CASE WHEN pct_change > 0 THEN 'INCREASE' ELSE 'DECREASE' END
+        ) AS ex
+        FROM raw_changes
+        ORDER BY ABS(pct_change) DESC, changed_at DESC
+        LIMIT LEAST(GREATEST(p_limit, 1), 5)
+      ) sub
+    )
+  )
+  FROM raw_changes;
+$function$;
+
+GRANT EXECUTE ON FUNCTION public.get_market_rate_changes(text, integer, integer) TO anon, authenticated, service_role;
