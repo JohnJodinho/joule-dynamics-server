@@ -52,14 +52,37 @@ METHODOLOGY_RAG_THRESHOLD = float(
 REAL_ESTATE_EMBEDDING_NORMALIZE = False
 AMARA_EMBEDDING_NORMALIZE = True
 
+# DAT-08: the one window table for rate change windows, in days. Every
+# default below (SQL functions in misc/pulse_ai_revamped_rpcs.sql and the
+# Python normalizers in services/supabase_service.py) reads from this
+# table, and the reference doc states the same values. Trend 14, anomaly
+# 30, spike 7, volatile 14, rate changes 7.
+RATE_WINDOW_DAYS = {
+    "trend": 14,
+    "anomaly": 30,
+    "spike": 7,
+    "volatile": 14,
+    "rate_changes": 7,
+}
+
 APP_WRITE_PROJECT_ID = os.environ.get("APP_WRITE_PROJECT_ID", "")
 APP_WRITE_API_ENDPOINT = os.environ.get("APP_WRITE_API_ENDPOINT", "")
 APP_WRITE_API_KEY = os.environ.get("APP_WRITE_API_KEY", "")
 APP_WRITE_BUCKET_ID = os.environ.get("APP_WRITE_BUCKET_ID", "")
 
 MAPBOX_ACCESS_TOKEN = os.environ.get("MAPBOX_ACCESS_TOKEN", "")
-CONTACT_EMAIL = os.environ.get("CONTACT_EMAIL", "hello@example.com")
-CONTACT_WHATSAPP = os.environ.get("CONTACT_WHATSAPP", "1234567890")
+CONTACT_EMAIL = os.environ.get("CONTACT_EMAIL", "")
+CONTACT_WHATSAPP = os.environ.get("CONTACT_WHATSAPP", "")
+
+# BE-11: the contact defaults were placeholders (hello@example.com and
+# 1234567890) that leaked into user-facing output. They are empty now,
+# and the app fails at startup with a named error if CONTACT_EMAIL is
+# unset, instead of silently sending users to a fake address.
+if not CONTACT_EMAIL:
+    raise RuntimeError(
+        "CONTACT_EMAIL is not set. Set CONTACT_EMAIL to the business "
+        "contact email (e.g. john@jouledynamics.me)."
+    )
 
 MARKET_CACHE_TTL_SECONDS = int(
     os.environ.get("MARKET_CACHE_TTL_SECONDS", "300"))

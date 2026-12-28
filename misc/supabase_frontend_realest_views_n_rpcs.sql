@@ -3,7 +3,12 @@
 -- Accepts optional filter params for the real_estate block so all KPIs reflect
 -- the active filter state from the frontend.
 
-DROP FUNCTION IF EXISTS public.get_dashboard_kpis(text, text, integer, boolean, uuid[], date, date);
+-- public.get_dashboard_kpis() (RPC) — Parameterized version
+-- Returns only the real_estate block (Phase 11, RET-01). The
+-- pricing and leads blocks were removed with the retirement of
+-- the products and leads systems. All p_* params default to NULL.
+
+DROP FUNCTION IF EXISTS public.get_dashboard_kpis();
 
 DROP FUNCTION IF EXISTS public.get_dashboard_kpis(text, text, integer, boolean, uuid[], date, date);
 
@@ -19,7 +24,7 @@ CREATE OR REPLACE FUNCTION public.get_dashboard_kpis(
 RETURNS json
 LANGUAGE sql
 SECURITY DEFINER
-AS $
+AS $function$
   WITH target_props AS (
     SELECT DISTINCT p.id, p.market, p.platform, p.bedrooms, p.is_active
     FROM properties p
@@ -37,45 +42,32 @@ AS $
     FROM rate_history rh
     JOIN target_props tp ON tp.id = rh.property_id
     ORDER BY rh.property_id, rh.created_at DESC
+  ),
+  -- DAT-06 + DAT-08: proper per-stay_date change series. One row per
+  -- observation of a stay_date, with the previous observation's rate.
+  change_series AS (
+    SELECT rh.property_id,
+      rh.nightly_rate,
+      LAG(rh.nightly_rate) OVER (
+        PARTITION BY rh.property_id, date(rh.stay_date)
+        ORDER BY rh.created_at
+      ) AS prev_rate
+    FROM rate_history rh
+    JOIN target_props tp ON tp.id = rh.property_id
+    WHERE rh.created_at >= NOW() - INTERVAL '7 days'
+      AND rh.nightly_rate IS NOT NULL
   )
   SELECT json_build_object(
-    'pricing', json_build_object(
-      'products_tracked',   (SELECT COUNT(*) FROM products),
-      'price_changes_7d',   (
-        SELECT COUNT(*) FROM price_history
-        WHERE created_at >= NOW() - INTERVAL '7 days'
-        AND price != (
-          SELECT price FROM price_history ph2
-          WHERE ph2.product_id = price_history.product_id
-          AND ph2.created_at < price_history.created_at
-          ORDER BY ph2.created_at DESC LIMIT 1
-        )
-      ),
-      'spikes_7d',          (
-        SELECT COUNT(*) FROM v_price_volatility
-        WHERE ABS(pct_above_trailing_avg) >= 25
-        AND created_at >= NOW() - INTERVAL '7 days'
-      ),
-      'last_scrape_status', (
-        SELECT last_status FROM v_scrape_health
-        WHERE job_type = 'PRICE_MONITOR'
-        ORDER BY last_started_at DESC LIMIT 1
-      ),
-      'tracking_since',     (SELECT MIN(created_at) FROM products)
-    ),
-    'leads', json_build_object(
-      'targets_crawled',      (SELECT COUNT(*) FROM lead_targets),
-      'new_leads_7d',         (SELECT COUNT(*) FROM leads WHERE created_at >= NOW() - INTERVAL '7 days'),
-      'total_leads_all_time', (SELECT COUNT(*) FROM leads),
-      'last_scrape_status',   (
-        SELECT last_status FROM v_scrape_health
-        WHERE job_type = 'LEAD_GEN'
-        ORDER BY last_started_at DESC LIMIT 1
-      )
-    ),
     'real_estate', json_build_object(
       -- Properties Tracked (exact count from target_props)
       'properties_tracked',     (SELECT COUNT(*) FROM target_props),
+
+      -- Basis for the tracked count (DAT-04 label)
+      'total_properties',       (SELECT COUNT(*) FROM properties),
+      'properties_reporting_7d', (
+        SELECT COUNT(DISTINCT property_id) FROM rate_history
+        WHERE created_at >= NOW() - INTERVAL '7 days'
+      ),
 
       -- Live Availability Breakdown
       'available_count',        (SELECT COUNT(*) FROM latest_scrape WHERE is_available = true),
@@ -88,25 +80,15 @@ AS $
         FROM latest_scrape
       ),
 
-      -- Rate Changes 7d (scrape-window based)
+      -- Rate Changes 7d (proper per-stay_date count, window function)
       'rate_changes_7d', (
-        SELECT COUNT(*)
-        FROM rate_history rh
-        JOIN target_props tp ON tp.id = rh.property_id
-        WHERE rh.created_at >= NOW() - INTERVAL '7 days'
-          AND rh.nightly_rate IS NOT NULL
-          AND rh.nightly_rate != (
-            SELECT nightly_rate FROM rate_history rh2
-            WHERE rh2.property_id = rh.property_id
-              AND rh2.created_at  < rh.created_at
-              AND rh2.nightly_rate IS NOT NULL
-            ORDER BY rh2.created_at DESC LIMIT 1
-          )
+        SELECT COUNT(*) FROM change_series
+        WHERE prev_rate IS NOT NULL AND nightly_rate <> prev_rate
       ),
 
-      -- Spikes 7d (>= 25% deviation from trailing avg within last 7 days)
+      -- Spikes 7d (distinct (property, stay_date) events, >= 25% deviation)
       'spikes_7d', (
-        SELECT COUNT(*)
+        SELECT COUNT(DISTINCT (v.property_id, date(v.stay_date)))
         FROM v_rate_volatility v
         JOIN target_props tp ON tp.id = v.property_id
         WHERE ABS(v.pct_above_trailing_avg) >= 25
@@ -122,8 +104,11 @@ AS $
         WHERE job_type = 'REAL_ESTATE_MONITOR'
       )
     )
-  );function$;
+  );
+$function$;
 
+-- Permissions
+GRANT EXECUTE ON FUNCTION public.get_dashboard_kpis(TEXT, TEXT, INTEGER, BOOLEAN, UUID[], DATE, DATE) TO anon;
 
 
 -- Permissions
@@ -132,7 +117,10 @@ GRANT EXECUTE ON FUNCTION public.get_dashboard_kpis(TEXT, TEXT, INTEGER, BOOLEAN
 
 
 -- public.v_rate_volatility — exact DDL
-create or replace view public.v_rate_volatility as
+-- public.v_rate_volatility — exact DDL
+-- Phase 11, DAT-05: trailing average over the prior 7 calendar
+-- days, NULL only when fewer than 3 days of data exist.
+CREATE OR REPLACE VIEW public.v_rate_volatility AS
 WITH day_ranked AS (
          SELECT rh_1.id,
             rh_1.property_id,
@@ -143,20 +131,25 @@ WITH day_ranked AS (
             rh_1.meta_data,
             rh_1.created_at,
             rh_1.updated_at,
-            dense_rank() OVER (PARTITION BY rh_1.property_id ORDER BY (date((rh_1.created_at AT TIME ZONE 'America/New_York'::text)))) AS day_rank
+            date((rh_1.created_at AT TIME ZONE 'America/New_York'::text)) AS scrape_date
            FROM rate_history rh_1
           WHERE rh_1.nightly_rate IS NOT NULL
         ), daily_avg AS (
          SELECT day_ranked.property_id,
-            day_ranked.day_rank,
+            day_ranked.scrape_date,
             avg(day_ranked.nightly_rate) AS day_avg
            FROM day_ranked
-          GROUP BY day_ranked.property_id, day_ranked.day_rank
+          GROUP BY day_ranked.property_id, day_ranked.scrape_date
         ), trailing_data AS (
          SELECT daily_avg.property_id,
-            daily_avg.day_rank,
-            avg(daily_avg.day_avg) OVER (PARTITION BY daily_avg.property_id ORDER BY daily_avg.day_rank ROWS BETWEEN 6 PRECEDING AND 1 PRECEDING) AS trailing_avg_rate
+            daily_avg.scrape_date,
+            CASE WHEN count(*) OVER w >= 3
+              THEN avg(daily_avg.day_avg) OVER w
+              ELSE NULL
+            END AS trailing_avg_rate
            FROM daily_avg
+          WINDOW w AS (PARTITION BY daily_avg.property_id ORDER BY daily_avg.scrape_date
+            RANGE BETWEEN INTERVAL '7 days' PRECEDING AND INTERVAL '1 day' PRECEDING)
         ), valid_rates AS (
          SELECT dr.id,
             dr.property_id,
@@ -165,7 +158,7 @@ WITH day_ranked AS (
             dr.created_at,
             t.trailing_avg_rate
            FROM day_ranked dr
-             JOIN trailing_data t ON t.property_id = dr.property_id AND t.day_rank = dr.day_rank
+             JOIN trailing_data t ON t.property_id = dr.property_id AND t.scrape_date = dr.scrape_date
         )
  SELECT rh.id,
     p.id AS property_id,
@@ -189,6 +182,7 @@ WITH day_ranked AS (
    FROM rate_history rh
      JOIN properties p ON p.id = rh.property_id
      LEFT JOIN valid_rates vr ON vr.id = rh.id;
+
 
 -- Permissions
 GRANT MAINTAIN ON TABLE public.v_rate_volatility TO anon;

@@ -374,7 +374,11 @@ def test_requirements_fully_pinned():
 def test_dockerfile_workers_timeout_healthcheck():
     text = open(os.path.join(REPO_ROOT, "Dockerfile")).read()
     assert "--workers 2" in text
-    assert "--timeout 60" in text
+    # Phase 9 fix: uvicorn 0.32.0 has no --timeout flag; the valid
+    # equivalent is --timeout-keep-alive. The old assertion ("--timeout 60")
+    # matched the invalid flag and was updated with the fix.
+    assert "--timeout-keep-alive 60" in text
+    assert "--timeout 60" not in text
     assert "HEALTHCHECK" in text
     assert "curl" in text and "/health" in text
     assert "mkdir -p /app/logs" not in text

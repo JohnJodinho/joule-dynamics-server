@@ -120,7 +120,7 @@ def _norm_market_trend(args: dict) -> dict:
     market = _first_val(args, "p_market", "market")
     if not market:
         return {"status": "error", "message": "p_market is required for get_market_trend. Call get_tracked_markets to see available markets."}
-    days = _clamp(_first_val(args, "p_days", "days"), 7, 90, default=14)
+    days = _clamp(_first_val(args, "p_days", "days"), 7, 90, default=config.RATE_WINDOW_DAYS["trend"])
     plat = _first_val(args, "p_platform", "platform")
     is_act = args.get("p_is_active") if "p_is_active" in args else True
     return {
@@ -140,7 +140,7 @@ def _norm_spike_alerts(args: dict) -> dict:
     except (ValueError, TypeError):
         return _cast_error("threshold_param", "a number")
     days = _clamp(_first_val(args, "days_param",
-                  "p_days", "days"), 1, 30, default=7)
+                  "p_days", "days"), 1, 30, default=config.RATE_WINDOW_DAYS["spike"])
     market = _first_val(args, "p_market", "market")
     limit = _clamp(_first_val(args, "p_limit", "limit"), 1, 15, default=8)
     pos = _norm_rank_pos(_first_val(args, "p_rank_position", "rank_position"))
@@ -157,7 +157,7 @@ def _norm_rate_anomaly_report(args: dict) -> dict:
     """Normalizes parameters for get_rate_anomaly_report."""
     search = _first_val(args, "p_property_search",
                         "p_search", "p_market", "property_search")
-    days = _clamp(_first_val(args, "p_days", "days"), 1, 90, default=30)
+    days = _clamp(_first_val(args, "p_days", "days"), 1, 90, default=config.RATE_WINDOW_DAYS["anomaly"])
     dev_raw = _first_val(args, "p_deviation_threshold",
                          "p_threshold", "deviation_threshold", default=25.0)
     try:
@@ -174,7 +174,7 @@ def _norm_rate_anomaly_report(args: dict) -> dict:
 def _norm_most_volatile_properties(args: dict) -> dict:
     """Normalizes parameters for get_most_volatile_properties."""
     market = _first_val(args, "p_market", "market")
-    days = _clamp(_first_val(args, "p_days", "days"), 7, 90, default=14)
+    days = _clamp(_first_val(args, "p_days", "days"), 7, 90, default=config.RATE_WINDOW_DAYS["volatile"])
     limit = _clamp(_first_val(args, "p_limit", "limit"), 1, 15, default=5)
     pos = _norm_rank_pos(_first_val(args, "p_rank_position", "rank_position"))
     return {
@@ -203,7 +203,7 @@ def _norm_property_rate_changes(args: dict) -> dict:
     start = _first_val(args, "start_date", "p_start_date")
     end = _first_val(args, "end_date", "p_end_date")
     days = _clamp(_first_val(args, "days_param",
-                  "p_days", "days"), 1, 90, default=14)
+                  "p_days", "days"), 1, 90, default=config.RATE_WINDOW_DAYS["rate_changes"])
     comp = _clamp(args.get("compare_window_days"), 1, 14, default=1)
     limit = _clamp(_first_val(args, "p_limit", "limit"), 1, 30, default=14)
     return {
@@ -335,7 +335,7 @@ def _norm_property_detail(args: dict) -> dict:
 def _norm_market_rate_changes(args: dict) -> dict:
     """Normalizes parameters for get_market_rate_changes."""
     market = _first_val(args, "p_market", "market")
-    days = _clamp(_first_val(args, "p_days", "days"), 1, 30, default=7)
+    days = _clamp(_first_val(args, "p_days", "days"), 1, 30, default=config.RATE_WINDOW_DAYS["rate_changes"])
     limit = _clamp(_first_val(args, "p_limit", "limit"), 1, 5, default=5)
     return {
         "p_market": str(market) if market else None,

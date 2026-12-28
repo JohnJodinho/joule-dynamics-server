@@ -444,8 +444,9 @@ async def get_dashboard_kpis(
     end_date: Optional[str] = Query(default=None),
 ):
     """Calls the 7 argument get_dashboard_kpis overload and returns its full
-    result. Callers read only the block they need. The zero argument
-    overload is ambiguous through PostgREST, so it is never called."""
+    result, which since Phase 11 (RET-01) is only the real_estate block.
+    The zero argument overload was dropped in Phase 11 (DAT-04), so only
+    the 7 argument form exists."""
     params: Dict[str, Any] = {}
     if market is not None:
         params["p_market"] = market
