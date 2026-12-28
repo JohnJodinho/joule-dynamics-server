@@ -9,6 +9,7 @@ Endpoints:
 import asyncio
 import json
 import logging
+from datetime import date, timedelta
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 from fastapi import APIRouter, Query, Request, Response, status
@@ -43,6 +44,34 @@ class ChatRequest(BaseModel):
     message:    str                         = Field(..., min_length=1, max_length=2000)
     session_id: Optional[str]               = Field(default=None, max_length=128)
     context:    Optional[Dict[str, Any]]    = Field(default_factory=dict)
+    # FE-09 / FE-14: the page sends the property the user picked in the
+    # chart (or the filter), the row count shown, and the picked property
+    # ids. They ride in the session context the agent loop sees, so the
+    # model answers for the picked property without asking which one.
+    selected_property_id:   Optional[str]       = Field(default=None, max_length=128)
+    selected_property_name: Optional[str]       = Field(default=None, max_length=512)
+    row_count:              Optional[int]       = Field(default=None, ge=0)
+    property_ids:           Optional[List[str]] = Field(default=None)
+
+
+def _merge_chat_context(payload: "ChatRequest") -> Dict[str, Any]:
+    """Merges the request body context with the FE-09 / FE-14 fields.
+
+    The widget sends URL filters as `context`; the picked property, the
+    row count and the picked property ids arrive as top level fields and
+    are folded into the same dict the agent loop receives, so nothing the
+    page knows is lost on the way to the model.
+    """
+    ctx: Dict[str, Any] = dict(payload.context or {})
+    if payload.selected_property_id:
+        ctx["selected_property_id"] = payload.selected_property_id
+    if payload.selected_property_name:
+        ctx["selected_property_name"] = payload.selected_property_name
+    if payload.row_count is not None:
+        ctx["row_count"] = payload.row_count
+    if payload.property_ids:
+        ctx["property_ids"] = list(payload.property_ids)
+    return ctx
 
 
 class ChatResponse(BaseModel):
@@ -258,7 +287,7 @@ async def handle_real_estate_chat(payload: ChatRequest, request: Request):
             process_chat_message(
                 user_query=payload.message,
                 session_id=raw_id,
-                session_context=payload.context or {},
+                session_context=_merge_chat_context(payload),
             ),
             timeout=_CHAT_TIMEOUT_SECONDS,
         )
@@ -325,7 +354,7 @@ async def handle_real_estate_chat_stream(payload: ChatRequest, request: Request)
             async for event in stream_chat_message(
                 user_query=payload.message,
                 session_id=raw_id,
-                session_context=payload.context or {},
+                session_context=_merge_chat_context(payload),
             ):
                 event_type = event.get("type", "token")
                 data = json.dumps(event)
@@ -440,6 +469,54 @@ async def get_dashboard_kpis(
     return res.data
 
 
+def _default_date_window(
+    start_date: Optional[str], end_date: Optional[str]
+) -> tuple[Optional[str], Optional[str]]:
+    """DAT-11: the filtered fetch carries a 7 day window by default.
+
+    When the caller picks no dates at all, the window is the last 7 days
+    of stay dates (today minus 7 days through today). An explicit date on
+    either side wins over the default for that side only.
+    """
+    if start_date is None and end_date is None:
+        today = date.today()
+        return (today - timedelta(days=7)).isoformat(), today.isoformat()
+    return start_date, end_date
+
+
+def _apply_volatility_filters(
+    query,
+    market: Optional[str],
+    markets: Optional[str],
+    platform: Optional[str],
+    bedrooms: Optional[int],
+    is_active: Optional[bool],
+    property_ids: Optional[str],
+    start_date: Optional[str],
+    end_date: Optional[str],
+):
+    """Applies the shared dashboard filters to a v_rate_volatility query."""
+    if market is not None:
+        query = query.eq("market", market)
+    market_list = _parse_ids(markets)
+    if market_list is not None:
+        query = query.in_("market", market_list)
+    if platform is not None:
+        query = query.eq("platform", platform)
+    if bedrooms is not None:
+        query = query.eq("bedrooms", bedrooms)
+    if is_active is not None:
+        query = query.eq("is_active", is_active)
+    ids = _parse_ids(property_ids)
+    if ids is not None:
+        query = query.in_("property_id", ids)
+    if start_date is not None:
+        query = query.gte("stay_date", start_date)
+    if end_date is not None:
+        query = query.lte("stay_date", end_date)
+    return query
+
+
 @router.get(
     "/dashboard/volatility",
     summary="Filtered v_rate_volatility rows for the dashboard",
@@ -466,28 +543,68 @@ async def get_dashboard_volatility(
             .order("stay_date", desc=True)
             .limit(limit)
         )
-        if market is not None:
-            query = query.eq("market", market)
-        market_list = _parse_ids(markets)
-        if market_list is not None:
-            query = query.in_("market", market_list)
-        if platform is not None:
-            query = query.eq("platform", platform)
-        if bedrooms is not None:
-            query = query.eq("bedrooms", bedrooms)
-        if is_active is not None:
-            query = query.eq("is_active", is_active)
-        ids = _parse_ids(property_ids)
-        if ids is not None:
-            query = query.in_("property_id", ids)
-        if start_date is not None:
-            query = query.gte("stay_date", start_date)
-        if end_date is not None:
-            query = query.lte("stay_date", end_date)
+        query = _apply_volatility_filters(
+            query, market, markets, platform, bedrooms, is_active,
+            property_ids, start_date, end_date,
+        )
         res = query.execute()
     except Exception as exc:
         return _dashboard_error(exc)
     return res.data
+
+
+@router.get(
+    "/dashboard/volatility/paged",
+    summary="Filtered v_rate_volatility rows in pages of 500 with a total count",
+)
+async def get_dashboard_volatility_paged(
+    market: Optional[str] = Query(default=None),
+    markets: Optional[str] = Query(default=None),
+    platform: Optional[str] = Query(default=None),
+    bedrooms: Optional[int] = Query(default=None),
+    is_active: Optional[bool] = Query(default=None),
+    property_ids: Optional[str] = Query(default=None),
+    start_date: Optional[str] = Query(default=None),
+    end_date: Optional[str] = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=500, ge=1, le=500),
+):
+    """FE-02 / DAT-11: the filtered rows in pages of 500 with the true
+    total, so the page can show the cut off and load every page on
+    scroll instead of silently truncating at 2500. The 7 day default
+    window from DAT-11 applies when the caller picks no dates."""
+    start_date, end_date = _default_date_window(start_date, end_date)
+    offset = (page - 1) * page_size
+    try:
+        count_query = _apply_volatility_filters(
+            supabase_admin.table("v_rate_volatility").select(
+                "property_id", count="exact"
+            ),
+            market, markets, platform, bedrooms, is_active,
+            property_ids, start_date, end_date,
+        )
+        count_res = count_query.limit(1).execute()
+        total = count_res.count if count_res.count is not None else 0
+
+        rows_query = _apply_volatility_filters(
+            supabase_admin.table("v_rate_volatility")
+            .select("*")
+            .order("recorded_at", desc=True)
+            .order("stay_date", desc=True)
+            .range(offset, offset + page_size - 1),
+            market, markets, platform, bedrooms, is_active,
+            property_ids, start_date, end_date,
+        )
+        rows_res = rows_query.execute()
+    except Exception as exc:
+        return _dashboard_error(exc)
+    return {
+        "rows": rows_res.data or [],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "loaded": len(rows_res.data or []),
+    }
 
 
 @router.get(
@@ -524,6 +641,92 @@ async def get_dashboard_properties():
         key=lambda p: ((p.get("market") or ""), (p.get("name") or "")),
     )
     return props
+
+
+# FE-08: country for a market name. The four tracked markets are known;
+# anything new the database adds later shows under its own name with
+# country "Other" until a mapping is added here, and the market list
+# itself always comes from the database, never from a hardcoded file.
+_MARKET_COUNTRIES: Dict[str, str] = {
+    "NYC/NJ Metro": "United States",
+    "Miami": "United States",
+    "Lagos": "Nigeria",
+    "Abuja": "Nigeria",
+}
+
+
+@router.get(
+    "/dashboard/markets",
+    summary="Tracked markets from the database with country and counts",
+)
+async def get_dashboard_markets():
+    """FE-08: the market list from the get_tracked_markets RPC, so a
+    market added in the database appears on the page with no frontend
+    edit. Country comes from the small server side map above."""
+    try:
+        res = supabase_admin.rpc("get_tracked_markets", {}).execute()
+    except Exception as exc:
+        return _dashboard_error(exc)
+    markets = []
+    for row in res.data or []:
+        name = (row.get("market") or "").strip()
+        if not name:
+            continue
+        markets.append({
+            "market": name,
+            "country": _MARKET_COUNTRIES.get(name, "Other"),
+            "active_properties": row.get("active_properties"),
+        })
+    markets.sort(key=lambda m: m["market"])
+    return markets
+
+
+@router.get(
+    "/dashboard/property/{property_id}",
+    summary="One tracked property with its latest rate row",
+)
+async def get_dashboard_property(property_id: str):
+    """FE-12: the property behind /real-estate/:id. Profile fields come
+    from the properties table; the latest rate row comes from
+    v_rate_volatility. A missing id answers 404."""
+    try:
+        res = (
+            supabase_admin.table("properties")
+            .select(
+                "id, name, market, platform, bedrooms, url, latitude, "
+                "longitude, is_active, host_name, avg_rating, review_count"
+            )
+            .eq("id", property_id)
+            .limit(1)
+            .execute()
+        )
+    except Exception as exc:
+        return _dashboard_error(exc)
+    rows = res.data or []
+    if not rows:
+        return _error(
+            code="PROPERTY_NOT_FOUND",
+            message="No tracked property has that id.",
+            retryable=False,
+            http_status=status.HTTP_404_NOT_FOUND,
+        )
+    prop = dict(rows[0])
+    try:
+        latest = (
+            supabase_admin.table("v_rate_volatility")
+            .select(
+                "nightly_rate, recorded_at, stay_date, currency, "
+                "trailing_avg_rate, pct_above_trailing_avg, is_available"
+            )
+            .eq("property_id", property_id)
+            .order("recorded_at", desc=True)
+            .limit(1)
+            .execute()
+        )
+        prop["latest_rate"] = (latest.data or [None])[0]
+    except Exception as exc:
+        return _dashboard_error(exc)
+    return prop
 
 
 @router.get(
