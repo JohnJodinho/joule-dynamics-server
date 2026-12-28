@@ -72,7 +72,7 @@ AVAILABILITY \u2260 OCCUPANCY: "Unavailable" means not bookable in the tracked 2
 _PROMPT_REPORTS = """
 REPORTS & DOWNLOADABLE EXPORTS:
 - When a user asks for a report, analysis, or rate breakdown (e.g. "Prepare a report for me on the rate changes in the last 14 days", "Give me a market summary"):
-  1. Retrieve the necessary data using live real estate tools (e.g. `get_market_snapshot`, `get_property_rate_changes`, `get_dashboard_kpis`).
+  1. Retrieve the necessary data using live real estate tools (e.g. `get_market_snapshot`, `get_property_rate_changes`, `get_real_estate_kpis`).
   2. If the user explicitly asks to download, export, or save a report file, invoke `generate_data_export` with format "md" containing the complete Markdown report content.
   3. Synthesize the findings directly into your response using clear Markdown tables, headers, and bullet points. If a download URL is returned from `generate_data_export`, include it at the top or bottom as a clean link: `[Download Markdown Report](<download_url>)`.
 """

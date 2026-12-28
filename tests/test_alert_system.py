@@ -84,15 +84,15 @@ class TestRouterClassification:
 
 
 class TestToolResolution:
-    """Verify _resolve_active_tools returns exactly 2 tools for ALERT_SUBSCRIPTION."""
+    """Verify _resolve_active_tools returns exactly 1 tool for ALERT_SUBSCRIPTION."""
 
-    def test_alert_subscription_returns_two_tools(self):
+    def test_alert_subscription_returns_one_tool(self):
         from services.agent_loop import _resolve_active_tools
         tools = _resolve_active_tools("ALERT_SUBSCRIPTION", "alert me", [], [])
         assert tools is not None
-        assert len(tools) == 2
+        assert len(tools) == 1
         tool_names = {t["function"]["name"] for t in tools}
-        assert tool_names == {"create_alert_subscription", "suggest_actions"}
+        assert tool_names == {"create_alert_subscription"}
 
     def test_path_a_unchanged(self):
         from services.agent_loop import _resolve_active_tools
@@ -157,17 +157,20 @@ class TestToolExecutorDispatch:
         from services.tool_executor import _LOCAL_HANDLERS
         assert "create_alert_subscription" in _LOCAL_HANDLERS
 
-    @pytest.mark.asyncio
-    async def test_handler_calls_alert_service(self):
+    def test_handler_calls_alert_service(self):
         mock_result = {"status": "pending", "message": "Confirmation email sent"}
         with patch("services.alert_service.create_pending_subscription", new_callable=AsyncMock, return_value=mock_result):
             from services.tool_executor import execute_tool_by_name
-            result = await execute_tool_by_name("create_alert_subscription", {
-                "email": "test@example.com",
-                "criteria_type": "spike",
-                "criteria": {"market": "Miami", "threshold_pct": 25},
-                "raw_request_text": "Alert me on Miami spikes",
-            })
+
+            async def _run():
+                return await execute_tool_by_name("create_alert_subscription", {
+                    "email": "test@example.com",
+                    "criteria_type": "spike",
+                    "criteria": {"market": "Miami", "threshold_pct": 25},
+                    "raw_request_text": "Alert me on Miami spikes",
+                })
+
+            result = asyncio.run(_run())
             assert result["status"] == "pending"
 
     def test_existing_handlers_preserved(self):

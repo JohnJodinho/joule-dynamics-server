@@ -82,14 +82,14 @@ PROPERTY_AND_GEO_TOOLS = [
         "type": "function",
         "function": {
             "name": "compare_properties",
-            "description": "Compare 2 to 10 specific properties side-by-side on current rate, 7-day average, bedroom count, platform, is_active, and availability status. Use when the user asks to compare specific listings.",
+            "description": "Compare 2 to 5 specific properties side-by-side on current rate, 7-day average, bedroom count, platform, is_active, and availability status. Use when the user asks to compare specific listings.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "p_property_ids": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "List of 2 to 10 property UUIDs or names to compare",
+                        "description": "List of 2 to 5 property UUIDs or names to compare",
                     }
                 },
                 "required": ["p_property_ids"],

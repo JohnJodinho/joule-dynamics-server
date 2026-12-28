@@ -20,6 +20,11 @@ from config import (
 
 logger = setup_logger(__name__)
 
+# BE-02: every Groq call is capped at 30 seconds. A timeout is not
+# retried: the caller answers it with a 504, so a hung upstream cannot
+# hold a worker past 35 seconds.
+GROQ_CALL_TIMEOUT_SECONDS = 30
+
 groq_client = Groq(api_key=GROQ_API_KEY)
 
 _STRUCTURAL_ERROR_CODES = frozenset({
@@ -70,7 +75,9 @@ async def groq_call(
 ):
     """
     Async Groq completion call with exponential backoff and jitter.
-    Raises immediately on structural 400 errors without retrying.
+    Raises immediately on structural 400 errors without retrying, and
+    raises TimeoutError without retrying when the 30 second call
+    timeout (BE-02) fires, so the route can answer with a 504.
     """
     last_exc = None
 
@@ -89,12 +96,22 @@ async def groq_call(
                 kwargs["response_format"] = response_format
 
             loop = asyncio.get_event_loop()
-            result = await loop.run_in_executor(
-                None,
-                lambda: groq_client.chat.completions.create(**kwargs),
+            result = await asyncio.wait_for(
+                loop.run_in_executor(
+                    None,
+                    lambda: groq_client.chat.completions.create(**kwargs),
+                ),
+                timeout=GROQ_CALL_TIMEOUT_SECONDS,
             )
             return result
 
+        except asyncio.TimeoutError:
+            logger.warning(
+                f"[groq_call] {model} timed out after {GROQ_CALL_TIMEOUT_SECONDS}s; not retrying"
+            )
+            raise TimeoutError(
+                f"groq_call: model={model} timed out after {GROQ_CALL_TIMEOUT_SECONDS}s"
+            ) from None
         except Exception as exc:
             last_exc = exc
             if is_structural_error(exc):

@@ -47,7 +47,7 @@ from services.tools import (
 
 logger = setup_logger(__name__)
 
-MAX_TOOL_ROUNDS = 2
+MAX_TOOL_ROUNDS = 3
 
 _TERMINAL_TOOLS = frozenset({
     "suggest_actions",
@@ -145,7 +145,11 @@ async def _execute_tool_calls(tool_calls: list, messages: list[dict], tool_resul
         fn = tc.function.name
         args = parse_tool_args(tc.function.arguments)
         logger.info(f"[agent_loop] executing tool={fn} args={args}")
-        result = await execute_tool_by_name(fn, args)
+        try:
+            result = await execute_tool_by_name(fn, args)
+        except Exception as exc:
+            logger.warning(f"[agent_loop] tool {fn} failed: {exc}")
+            result = {"status": "error", "message": f"Tool '{fn}' failed: {exc}"}
         tool_results.append({"tool": fn, "args": args})
         messages.append({
             "tool_call_id": tc.id,
@@ -165,7 +169,11 @@ async def _execute_streaming_tool_calls(
         fn = tc.function.name
         args = parse_tool_args(tc.function.arguments)
         yield {"type": "tool_call", "tool": fn, "args": args}
-        result = await execute_tool_by_name(fn, args)
+        try:
+            result = await execute_tool_by_name(fn, args)
+        except Exception as exc:
+            logger.warning(f"[agent_loop] tool {fn} failed: {exc}")
+            result = {"status": "error", "message": f"Tool '{fn}' failed: {exc}"}
         tool_results.append({"tool": fn, "args": args})
         messages.append({
             "tool_call_id": tc.id,
@@ -201,9 +209,20 @@ def _extract_early_prose(msg: object, round_num: int) -> str | None:
     return strip_internal_model_markers(content)
 
 
-async def _synthesize_markdown(messages: list[dict], directive: dict | None = None) -> str:
-    """Turn 2: Synthesize retrieved data into natural language Markdown with tools disabled."""
-    synth_messages = list(messages) + [directive or _SYNTHESIS_DIRECTIVE]
+async def _synthesize_markdown(messages: list[dict], directive: dict | None = None, tool_results: list | None = None) -> str:
+    """Turn 2: Synthesize retrieved data into natural language Markdown with tools disabled.
+
+    On a structural 400 (BE-01), the failed generation is recovered the same
+    way the retrieval path recovers it, and synthesis is retried once with
+    the recovered tool result in context. At most one recovery retry happens
+    per synthesis call. If every model still fails, the reply is a short
+    error naming the answer type that failed, not a generic fallback.
+    """
+    if tool_results is None:
+        tool_results = []
+    directive = directive or _SYNTHESIS_DIRECTIVE
+    synth_messages = list(messages) + [directive]
+    recovery_tried = False
     for model in [GROQ_SYNTHESIS_MODEL, GROQ_FALLBACK_SYNTHESIS_MODEL, GROQ_FALLBACK_ROUTE_MODEL]:
         try:
             res = await groq_call(
@@ -219,7 +238,31 @@ async def _synthesize_markdown(messages: list[dict], directive: dict | None = No
                 return cleaned
         except Exception as exc:
             logger.warning(f"[agent_loop] synthesis failed on {model}: {exc}")
-    return _REPLY_FALLBACK
+            if not recovery_tried:
+                recovery_tried = True
+                recovered = await _recover_failed_generation(exc, messages, tool_results)
+                if recovered:
+                    logger.info(f"[agent_loop] synthesis recovered a tool call on {model}; retrying synthesis once")
+                    synth_messages = list(messages) + [directive]
+                    try:
+                        res = await groq_call(
+                            model=model,
+                            messages=synth_messages,
+                            tools=None,
+                            max_tokens=3500,
+                            temperature=0.2,
+                        )
+                        raw = res.choices[0].message.content or ""
+                        cleaned = strip_internal_model_markers(raw)
+                        if cleaned:
+                            return cleaned
+                    except Exception as retry_exc:
+                        logger.warning(f"[agent_loop] synthesis retry failed on {model}: {retry_exc}")
+    kind = "action confirmation" if directive is _ACTION_DIRECTIVE else "market analysis"
+    return (
+        f"I could not complete the {kind} answer because the synthesis step failed "
+        "after trying the available models. Please try rephrasing your question."
+    )
 
 
 async def run_agent_loop(
@@ -253,7 +296,7 @@ async def run_agent_loop(
             break
 
     directive = _choose_directive(tool_results)
-    reply_text = await _synthesize_markdown(messages, directive)
+    reply_text = await _synthesize_markdown(messages, directive, tool_results)
 
     if suggested_actions_out is not None:
         suggested_actions_out.extend(await resolve_actions_safely(user_query, reply_text, tool_results))

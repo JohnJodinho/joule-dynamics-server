@@ -83,14 +83,14 @@ _MARKET_TOOLS = [
                     },
                     "p_start_date": {
                         "type": "string",
-                        "description": "Snapshot date start (YYYY-MM-DD). Defaults to yesterday if omitted.",
+                        "description": "Snapshot date start (YYYY-MM-DD). Required: both dates must be given.",
                     },
                     "p_end_date": {
                         "type": "string",
-                        "description": "Snapshot date end (YYYY-MM-DD). Defaults to yesterday if omitted.",
+                        "description": "Snapshot date end (YYYY-MM-DD). Required: both dates must be given.",
                     },
                 },
-                "required": ["p_market"],
+                "required": ["p_market", "p_start_date", "p_end_date"],
             },
         },
     },
