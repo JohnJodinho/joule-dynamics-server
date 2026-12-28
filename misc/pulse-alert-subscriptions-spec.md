@@ -8,11 +8,11 @@ User: "let me know when property_a in Miami spikes again"
 ROUTER: classifies as ALERT_SUBSCRIPTION (fast, cheap — exactly 7 classifications)
         ↓
 AGENT LOOP (_resolve_active_tools):
-  - Injects exactly 2 tools: create_alert_subscription + suggest_actions
+  - Injects exactly 1 tool: create_alert_subscription
   - Prompt: _PROMPT_BASE + _PROMPT_ALERT + _PROMPT_RESPONSE_RULES
         ↓
 SYNTHESIS:
-  - Missing details? → invokes suggest_actions with concrete chips
+  - Missing details? → asks the user for the missing details in prose (only create_alert_subscription is exposed on this path)
   - Details complete? → invokes create_alert_subscription (PENDING, unconfirmed)
         ↓
 CONFIRMATION EMAIL:
@@ -72,7 +72,7 @@ Prompt instructions guide the router to detect explicit future-monitoring intent
 ## 3. Tool Definition & Token Budget (`services/alert_tool_schema.py`)
 
 To preserve strict token economy:
-- Exactly 2 tools are exposed during `ALERT_SUBSCRIPTION` turns: `create_alert_subscription` and `suggest_actions`.
+- Exactly 1 tool is exposed during `ALERT_SUBSCRIPTION` turns: `create_alert_subscription`.
 - No heavy SQL or market analysis tools are loaded into context during subscription creation.
 
 ```json

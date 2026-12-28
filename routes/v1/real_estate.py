@@ -6,6 +6,7 @@ Endpoints:
   POST /api/v1/real-estate/chat/stream   — SSE streaming response (preferred)
   GET  /api/v1/real-estate/chat/starters — suggested prompt starters
 """
+import asyncio
 import json
 import logging
 from typing import Any, AsyncIterator, Dict, List, Optional
@@ -27,6 +28,10 @@ from services.supabase_service import supabase_admin
 from services.observability import setup_logger
 
 logger = setup_logger(__name__)
+
+# BE-02: a non-streaming chat turn is capped at 30 seconds end to end.
+# A timeout answers 504, so a hung upstream cannot hold the worker.
+_CHAT_TIMEOUT_SECONDS = 30
 
 router = APIRouter(
     prefix="/api/v1/real-estate",
@@ -246,10 +251,13 @@ async def handle_real_estate_chat(payload: ChatRequest, request: Request):
         return _rate_limit_error_response(rate_exc)
 
     try:
-        result = await process_chat_message(
-            user_query=payload.message,
-            session_id=raw_id,
-            session_context=payload.context or {},
+        result = await asyncio.wait_for(
+            process_chat_message(
+                user_query=payload.message,
+                session_id=raw_id,
+                session_context=payload.context or {},
+            ),
+            timeout=_CHAT_TIMEOUT_SECONDS,
         )
         return ChatResponse(
             reply=result["reply"],
@@ -258,6 +266,14 @@ async def handle_real_estate_chat(payload: ChatRequest, request: Request):
             suggested_actions=result.get("suggested_actions", []),
         )
 
+    except asyncio.TimeoutError:
+        logger.warning(f"Chat turn timed out [{raw_id}] after {_CHAT_TIMEOUT_SECONDS}s")
+        return _error(
+            code="UPSTREAM_TIMEOUT",
+            message="The AI service took too long to respond. Please try again in a moment.",
+            retryable=True,
+            http_status=status.HTTP_504_GATEWAY_TIMEOUT,
+        )
     except Exception as exc:
         return _handle_exception(exc, raw_id)
 
@@ -568,6 +584,15 @@ async def get_dashboard_runs(
 
 def _handle_exception(exc: Exception, session_id: str) -> JSONResponse:
     """Classifies runtime exceptions and maps to structured error responses."""
+    if isinstance(exc, asyncio.TimeoutError):
+        logger.warning(f"Upstream timeout [{session_id}]: {exc}")
+        return _error(
+            code="UPSTREAM_TIMEOUT",
+            message="The AI service took too long to respond. Please try again in a moment.",
+            retryable=True,
+            http_status=status.HTTP_504_GATEWAY_TIMEOUT,
+        )
+
     err_str = str(exc).lower()
 
     if is_structural_error(exc):

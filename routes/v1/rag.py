@@ -4,6 +4,7 @@ RAG Chat — v1 API routes.
 Endpoints:
   POST /api/v1/rag/chat — Amara Home & Kitchen customer support RAG chat
 """
+import asyncio
 import logging
 import os
 from typing import Optional
@@ -18,6 +19,10 @@ from services.rate_limiter import get_client_ip, limiter
 from kb_docs import KB_DOCS
 
 logger = logging.getLogger(__name__)
+
+# BE-02: a RAG turn is capped at 30 seconds end to end. A timeout
+# answers 504, so a hung upstream cannot hold the worker.
+_RAG_TIMEOUT_SECONDS = 30
 
 router = APIRouter(
     prefix="/api/v1/rag",
@@ -89,17 +94,51 @@ def _ask_groq(question: str, context: str, model: str = "llama-3.3-70b-versatile
     return resp.choices[0].message.content
 
 
+class _EmbeddingUnavailable(Exception):
+    """Raised when the embedding service fails, so the route answers 503."""
+
+
+class _UpstreamUnavailable(Exception):
+    """Raised when both Groq models fail, so the route answers 503."""
+
+
+def _run_rag(question: str) -> str:
+    """Blocking RAG work: retrieve context, ask Groq with one fallback.
+
+    Runs in a worker thread under the 30 second route timeout (BE-02).
+    """
+    try:
+        context_chunks = _retrieve(question)
+    except Exception as exc:
+        logger.error(f"Embedding service failed for RAG chat: {exc}")
+        raise _EmbeddingUnavailable() from exc
+    context = "\n".join(context_chunks)
+    try:
+        return _ask_groq(question, context,
+                         model="llama-3.3-70b-versatile")
+    except Exception as primary_err:
+        logger.warning(
+            f"Primary model failed for RAG chat: {primary_err}. Falling back.")
+        try:
+            return _ask_groq(question, context,
+                             model="llama-3.1-8b-instant")
+        except Exception as fallback_err:
+            logger.error(f"Fallback model also failed: {fallback_err}")
+            raise _UpstreamUnavailable() from fallback_err
+
+
 @router.post(
     "/chat",
     response_model=RagChatResponse,
     responses={
         429: {"description": "Rate limit exceeded"},
         503: {"description": "AI service unavailable"},
+        504: {"description": "AI service timed out"},
         500: {"description": "Unexpected server error"},
     },
     summary="Customer support RAG chat (Amara Home & Kitchen)",
 )
-def rag_chat(req: RagChatRequest, request: Request):
+async def rag_chat(req: RagChatRequest, request: Request):
     """Answers customer queries based on the Amara Home & Kitchen knowledge base."""
     # Same rate limit check as the real estate chat routes (SEC-04). The
     # RAG route has no session id, so the caller IP is the key. A per key
@@ -116,29 +155,28 @@ def rag_chat(req: RagChatRequest, request: Request):
                                "retryable": True}},
         )
     try:
-        context_chunks = _retrieve(req.question)
-    except Exception as exc:
-        logger.error(f"Embedding service failed for RAG chat: {exc}")
+        answer = await asyncio.wait_for(
+            asyncio.to_thread(_run_rag, req.question),
+            timeout=_RAG_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        logger.warning(f"RAG chat timed out after {_RAG_TIMEOUT_SECONDS}s")
+        return JSONResponse(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            content={"error": {"code": "UPSTREAM_TIMEOUT",
+                               "message": "The AI service took too long to respond. Please try again in a moment.",
+                               "retryable": True}},
+        )
+    except _EmbeddingUnavailable:
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content={"error": {"code": "EMBEDDING_SERVICE_UNAVAILABLE",
                                "message": "The search service is temporarily unavailable.", "retryable": True}},
         )
-    context = "\n".join(context_chunks)
-    try:
-        answer = _ask_groq(req.question, context,
-                           model="llama-3.3-70b-versatile")
-    except Exception as primary_err:
-        logger.warning(
-            f"Primary model failed for RAG chat: {primary_err}. Falling back.")
-        try:
-            answer = _ask_groq(req.question, context,
-                               model="llama-3.1-8b-instant")
-        except Exception as fallback_err:
-            logger.error(f"Fallback model also failed: {fallback_err}")
-            return JSONResponse(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                content={"error": {"code": "UPSTREAM_UNAVAILABLE",
-                                   "message": "The AI service is temporarily unavailable.", "retryable": True}},
-            )
+    except _UpstreamUnavailable:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"error": {"code": "UPSTREAM_UNAVAILABLE",
+                               "message": "The AI service is temporarily unavailable.", "retryable": True}},
+        )
     return RagChatResponse(answer=answer)

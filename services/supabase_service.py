@@ -48,6 +48,13 @@ def _clamp(value, lo, hi, default=None):
         return default
 
 
+def _cast_error(field: str, expected: str) -> dict:
+    """Tool error dict for a bad LLM argument, same status/message shape
+    as the other normaliser errors (BE-03). The model can correct the
+    named field instead of the turn ending as a 500."""
+    return {"status": "error", "message": f"Invalid value for '{field}': expected {expected}."}
+
+
 def _norm_rank_pos(pos) -> str:
     """Normalizes rank position to 'top', 'bottom', or 'middle'."""
     pos_str = str(pos or "top").lower()
@@ -57,10 +64,15 @@ def _norm_rank_pos(pos) -> str:
 def _norm_kpis(args: dict) -> dict:
     """Normalizes parameters for get_real_estate_kpis."""
     bedrooms = _first_val(args, "p_bedrooms", "bedrooms")
+    if bedrooms is not None:
+        try:
+            bedrooms = int(bedrooms)
+        except (ValueError, TypeError):
+            return _cast_error("p_bedrooms", "an integer")
     return {
         "p_market": _first_val(args, "p_market", "market"),
         "p_platform": _first_val(args, "p_platform", "platform"),
-        "p_bedrooms": int(bedrooms) if bedrooms is not None else None,
+        "p_bedrooms": bedrooms,
         "p_is_active": args.get("p_is_active") if "p_is_active" in args else True,
         "p_property_ids": _first_val(args, "p_property_ids", "property_ids"),
         "p_start_date": _first_val(args, "p_start_date", "start_date"),
@@ -117,8 +129,12 @@ def _norm_market_trend(args: dict) -> dict:
 
 def _norm_spike_alerts(args: dict) -> dict:
     """Normalizes parameters for get_spike_alerts."""
-    thresh = float(_first_val(args, "threshold_param",
-                   "p_threshold", "threshold", default=25.0))
+    thresh_raw = _first_val(args, "threshold_param",
+                            "p_threshold", "threshold", default=25.0)
+    try:
+        thresh = float(thresh_raw)
+    except (ValueError, TypeError):
+        return _cast_error("threshold_param", "a number")
     days = _clamp(_first_val(args, "days_param",
                   "p_days", "days"), 1, 30, default=7)
     market = _first_val(args, "p_market", "market")
@@ -138,8 +154,12 @@ def _norm_rate_anomaly_report(args: dict) -> dict:
     search = _first_val(args, "p_property_search",
                         "p_search", "p_market", "property_search")
     days = _clamp(_first_val(args, "p_days", "days"), 1, 90, default=30)
-    dev = float(_first_val(args, "p_deviation_threshold",
-                "p_threshold", "deviation_threshold", default=25.0))
+    dev_raw = _first_val(args, "p_deviation_threshold",
+                         "p_threshold", "deviation_threshold", default=25.0)
+    try:
+        dev = float(dev_raw)
+    except (ValueError, TypeError):
+        return _cast_error("p_deviation_threshold", "a number")
     return {
         "p_property_search": str(search) if search else None,
         "p_days": days,
@@ -173,7 +193,9 @@ def _norm_property_snapshot(args: dict) -> dict:
 def _norm_property_rate_changes(args: dict) -> dict:
     """Normalizes parameters for get_property_rate_changes."""
     search = _first_val(args, "property_search", "p_property_search",
-                        "p_property_id", "property_id", "p_market", default="")
+                        "p_property_id", "property_id", default="")
+    if not search:
+        return {"status": "error", "message": "get_property_rate_changes requires a property name or UUID. Ask the user which property they mean."}
     start = _first_val(args, "start_date", "p_start_date")
     end = _first_val(args, "end_date", "p_end_date")
     days = _clamp(_first_val(args, "days_param",
@@ -194,8 +216,8 @@ def _norm_compare_properties(args: dict) -> dict:
     """Normalizes parameters for compare_properties."""
     ids = _first_val(args, "p_property_ids", "property_ids", default=[])
     if not isinstance(ids, list) or len(ids) < 2:
-        return {"status": "error", "message": "compare_properties requires a list of 2-10 property names or UUIDs in p_property_ids."}
-    return {"p_property_ids": ids[:10]}
+        return {"status": "error", "message": "compare_properties requires a list of 2-5 property names or UUIDs in p_property_ids."}
+    return {"p_property_ids": ids[:5]}
 
 
 def _norm_search_properties(args: dict) -> dict:
@@ -204,6 +226,11 @@ def _norm_search_properties(args: dict) -> dict:
     market = _first_val(args, "p_market", "market")
     platform = _first_val(args, "p_platform", "platform")
     bedrooms = _first_val(args, "p_bedrooms", "bedrooms")
+    if bedrooms is not None:
+        try:
+            bedrooms = int(bedrooms)
+        except (ValueError, TypeError):
+            return _cast_error("p_bedrooms", "an integer")
     avail = args.get(
         "p_available") if "p_available" in args else args.get("available")
     is_act = args.get("p_is_active") if "p_is_active" in args else True
@@ -214,7 +241,7 @@ def _norm_search_properties(args: dict) -> dict:
         "p_search": str(search) if search else None,
         "p_market": str(market) if market else None,
         "p_platform": str(platform) if platform else None,
-        "p_bedrooms": int(bedrooms) if bedrooms is not None else None,
+        "p_bedrooms": bedrooms,
         "p_available": bool(avail) if avail is not None else None,
         "p_is_active": bool(is_act) if is_act is not None else None,
         "p_rank_position": pos,
@@ -243,11 +270,19 @@ def _norm_nearby_properties(args: dict) -> dict:
             "message": "get_nearby_properties requires p_latitude and p_longitude. Call geocode_address first if you only have an address."
         }
     rad_raw = _first_val(args, "p_radius_km", "radius_km", default=5.0)
-    rad = max(0.1, min(float(rad_raw), 20.0))
+    try:
+        rad = max(0.1, min(float(rad_raw), 20.0))
+    except (ValueError, TypeError):
+        return _cast_error("p_radius_km", "a number")
     limit = _clamp(_first_val(args, "p_limit", "limit"), 1, 20, default=6)
+    try:
+        lat_f = float(lat)
+        lon_f = float(lon)
+    except (ValueError, TypeError):
+        return _cast_error("p_latitude and p_longitude", "numbers")
     return {
-        "p_latitude": float(lat),
-        "p_longitude": float(lon),
+        "p_latitude": lat_f,
+        "p_longitude": lon_f,
         "p_radius_km": rad,
         "p_limit": limit,
     }
@@ -307,7 +342,6 @@ def _norm_market_rate_changes(args: dict) -> dict:
 
 _TOOL_NORMALIZERS = {
     "get_real_estate_kpis": _norm_kpis,
-    "get_dashboard_kpis": _norm_kpis,
     "get_market_averages": _norm_market_averages,
     "get_market_snapshot": _norm_market_snapshot,
     "get_market_trend": _norm_market_trend,

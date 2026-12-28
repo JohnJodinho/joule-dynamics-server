@@ -108,13 +108,21 @@ _LOCAL_HANDLERS = {
 
 
 async def execute_tool_by_name(func_name: str, func_args: dict) -> dict:
-    """Dispatches a tool call by name, routing to local handlers or Supabase RPC."""
-    handler = _LOCAL_HANDLERS.get(func_name)
-    if handler:
-        if asyncio.iscoroutinefunction(handler):
-            return await handler(func_args)
-        return handler(func_args)
-    return await execute_tool_rpc(func_name, func_args)
+    """Dispatches a tool call by name, routing to local handlers or Supabase RPC.
+
+    A failure anywhere in the dispatch returns a tool error dict the model
+    can correct (BE-03), never an exception that ends the turn as a 500.
+    """
+    try:
+        handler = _LOCAL_HANDLERS.get(func_name)
+        if handler:
+            if asyncio.iscoroutinefunction(handler):
+                return await handler(func_args)
+            return handler(func_args)
+        return await execute_tool_rpc(func_name, func_args)
+    except Exception as exc:
+        logger.error(f"Tool '{func_name}' failed: {exc}")
+        return {"status": "error", "message": f"Tool '{func_name}' failed: {exc}"}
 
 
 def _parse_json_direct(failed_gen: str) -> tuple[str | None, dict | None]:

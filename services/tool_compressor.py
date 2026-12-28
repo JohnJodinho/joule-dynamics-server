@@ -19,7 +19,7 @@ logger = setup_logger(__name__)
 _MAX_ROWS = 30
 _MAX_RESULT_CHARS = 2000
 
-_LIST_KEYS = ("items", "results", "compared", "rate_history", "ranked_properties", "newly_added", "untracked_or_removed")
+_LIST_KEYS = ("items", "results", "compared", "rate_history", "ranked_properties", "newly_added", "untracked_or_removed", "examples")
 
 
 def _clean_value(val):
@@ -75,14 +75,19 @@ def _unwrap_payload(func_name: str, db_result: dict) -> tuple[str | None, list |
     return None, data, outer_metadata
 
 
-def _filter_and_slice_rows(func_name: str, rows: list) -> tuple[str | None, list[dict], bool]:
-    """Filters out empty rows and slices list to _MAX_ROWS limit."""
+def _filter_and_slice_rows(func_name: str, rows: list) -> tuple[str | None, list[dict], bool, int]:
+    """Filters out empty rows and slices list to _MAX_ROWS limit.
+
+    Returns the error string, the kept rows, whether any rows were cut,
+    and the total row count, so the truncation note can say how many
+    rows were cut (BE-10).
+    """
     data = [row for row in rows if isinstance(row, dict) and any(v is not None for v in row.values())]
     if not data:
-        return f"Tool '{func_name}': all returned rows were empty.", [], False
+        return f"Tool '{func_name}': all returned rows were empty.", [], False, 0
     if len(data) > _MAX_ROWS:
-        return None, data[:_MAX_ROWS], True
-    return None, data, False
+        return None, data[:_MAX_ROWS], True, len(data)
+    return None, data, False, len(data)
 
 
 def _find_candidate_keys(first_row: dict) -> list[str]:
@@ -113,7 +118,7 @@ def _hoist_metadata(data: list[dict], outer_metadata: dict) -> tuple[str, list[s
     return header_str, active_keys
 
 
-def _render_csv_table(data: list[dict], active_keys: list[str], header_str: str, truncated: bool) -> str:
+def _render_csv_table(data: list[dict], active_keys: list[str], header_str: str, truncated: bool, total_rows: int = 0) -> str:
     """Renders data rows as CSV text with optional truncation notice."""
     buf = io.StringIO()
     writer = csv.writer(buf)
@@ -122,7 +127,7 @@ def _render_csv_table(data: list[dict], active_keys: list[str], header_str: str,
         writer.writerow([_clean_value(row.get(k)) for k in active_keys])
 
     truncation_notice = (
-        f"\n[Truncated to {_MAX_ROWS} rows. Advise user to narrow date range or add filters.]"
+        f"\n[Truncated to {_MAX_ROWS} of {total_rows} rows ({total_rows - _MAX_ROWS} cut). Advise user to narrow date range or add filters.]"
         if truncated else ""
     )
     return f"{header_str}{buf.getvalue().strip()}{truncation_notice}"
@@ -150,12 +155,12 @@ def compress_tool_output(func_name: str, db_result: dict) -> str:
     if early_return is not None:
         return early_return
 
-    early_filter_err, valid_rows, truncated = _filter_and_slice_rows(func_name, data)
+    early_filter_err, valid_rows, truncated, total_rows = _filter_and_slice_rows(func_name, data)
     if early_filter_err is not None:
         return early_filter_err
 
     header_str, active_keys = _hoist_metadata(valid_rows, outer_metadata)
-    rendered = _render_csv_table(valid_rows, active_keys, header_str, truncated)
+    rendered = _render_csv_table(valid_rows, active_keys, header_str, truncated, total_rows)
     return _cap_result_string(rendered)
 
 

@@ -46,7 +46,7 @@ def _model_info() -> dict:
     response = _request(
         _session.get,
         f"{EMBEDDING_API_BASE_URL}/v1/models",
-        timeout=(5, 15),
+        timeout=10,
     )
     models = response.json().get("data", [])
     for model in models:
@@ -83,7 +83,7 @@ def embed_texts(
                 "input": batch,
                 "normalize_embeddings": normalize_embeddings,
             },
-            timeout=(5, 100),
+            timeout=10,
         )
         result = response.json()
         if result.get("model") != MODEL_ALIAS or result.get("dimensions") != dimensions:
