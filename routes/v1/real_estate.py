@@ -25,7 +25,7 @@ from services.session import (
     verify_session_token,
 )
 from services.supabase_service import supabase_admin
-from services.observability import setup_logger
+from services.observability import set_session_id, setup_logger
 
 logger = setup_logger(__name__)
 
@@ -246,6 +246,8 @@ async def handle_real_estate_chat(payload: ChatRequest, request: Request):
             retryable=False,
             http_status=status.HTTP_400_BAD_REQUEST,
         )
+    # OBS-01: the session id rides on every log record for this turn.
+    set_session_id(raw_id)
     try:
         _check_rate_limit(raw_id)
     except Exception as rate_exc:
@@ -306,6 +308,8 @@ async def handle_real_estate_chat_stream(payload: ChatRequest, request: Request)
             status_code=status.HTTP_400_BAD_REQUEST,
             content={"error": {"code": "INVALID_SESSION", "message": "A valid session id is required. Please start a new chat.", "retryable": False}},
         )
+    # OBS-01: the session id rides on every log record for this turn.
+    set_session_id(raw_id)
     try:
         _check_rate_limit(raw_id)
     except Exception as rate_exc:
