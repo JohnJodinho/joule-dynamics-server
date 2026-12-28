@@ -50,6 +50,7 @@ class ChatResponse(BaseModel):
     path_used:        str
     tools_called:     List[Dict[str, Any]] = []
     suggested_actions: List[str]           = []
+    sources:          List[str]           = []
 
 
 class ErrorDetail(BaseModel):
@@ -264,6 +265,7 @@ async def handle_real_estate_chat(payload: ChatRequest, request: Request):
             path_used=result["path_used"],
             tools_called=result.get("tools_called", []),
             suggested_actions=result.get("suggested_actions", []),
+            sources=result.get("sources", []),
         )
 
     except asyncio.TimeoutError:

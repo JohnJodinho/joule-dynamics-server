@@ -3,7 +3,11 @@ import re
 from datetime import date as dt_date
 from supabase import create_client, Client
 from services.embedding_service import embed_texts
+from services.observability import setup_logger
+import config
 from config import SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY
+
+logger = setup_logger(__name__)
 
 # Backend data client. Uses the service role key, not the publishable key:
 # SEC-01 revokes the anon grants on the views and RPCs, so a client holding
@@ -412,18 +416,62 @@ async def execute_tool_rpc(func_name: str, args: dict) -> dict:
 
 
 async def search_methodology_rag(query: str, top_k: int = 3) -> list:
-    """Embeds query and retrieves top matching methodology documentation chunks."""
+    """Embeds query and retrieves top matching methodology documentation chunks.
+
+    Returns a list of dicts with section_title, chunk_content and
+    similarity. The threshold is METHODOLOGY_RAG_THRESHOLD from config,
+    0.5, matching the match_re_methodology SQL default. Rows whose stored
+    vector is not 768-dim are skipped and logged (RAG-03 query-time size
+    check), so one stale row cannot poison the answer.
+    """
     try:
-        vector = embed_texts(query, normalize_embeddings=False)[0].tolist()
+        vector = embed_texts(
+            query,
+            normalize_embeddings=config.REAL_ESTATE_EMBEDDING_NORMALIZE,
+            input_type="query",
+        )[0].tolist()
         res = supabase.rpc(
             "match_re_methodology",
             {
                 "query_embedding": vector,
-                "match_threshold": 0.20,
+                "match_threshold": config.METHODOLOGY_RAG_THRESHOLD,
                 "match_count": top_k
             }
         ).execute()
-        return [f"### {item['section_title']}\n{item['chunk_content']}" for item in res.data]
+        rows = res.data or []
     except Exception as e:
-        print(f"RAG Retrieval Error: {e}")
+        logger.error(f"Methodology RAG retrieval failed: {e}")
         return []
+    results = [
+        {
+            "section_title": item.get("section_title", ""),
+            "chunk_content": item.get("chunk_content", ""),
+            "similarity": item.get("similarity"),
+        }
+        for item in rows
+    ]
+    if not results:
+        return results
+    try:
+        check = supabase.table("re_knowledge_base").select(
+            "section_title, embedding").in_(
+                "section_title",
+                [row["section_title"] for row in results]).execute()
+        stored_dims = {
+            row["section_title"]: len(row.get("embedding") or [])
+            for row in (check.data or [])
+        }
+    except Exception as e:
+        logger.error(f"Methodology RAG dimension check failed: {e}")
+        return results
+    kept = []
+    for row in results:
+        dims = stored_dims.get(row["section_title"])
+        if dims is not None and dims != config.EMBEDDING_DIMENSIONS:
+            logger.warning(
+                "Skipping methodology chunk with a %s-dim stored vector "
+                "(expected %s): %s",
+                dims, config.EMBEDDING_DIMENSIONS, row["section_title"])
+            continue
+        kept.append(row)
+    return kept

@@ -156,8 +156,13 @@ def _get_tool_embeddings() -> np.ndarray:
     global _TOOL_EMBEDDINGS
     if _TOOL_EMBEDDINGS is None:
         from services.embedding_service import embed_texts
+        import config
         descs = [entry["retrieval_description"] for entry in TOOL_REGISTRY]
-        _TOOL_EMBEDDINGS = embed_texts(descs, normalize_embeddings=True)
+        _TOOL_EMBEDDINGS = embed_texts(
+            descs,
+            normalize_embeddings=config.REAL_ESTATE_EMBEDDING_NORMALIZE,
+            input_type="document",
+        )
     return _TOOL_EMBEDDINGS
 
 
@@ -187,7 +192,12 @@ def _rank_candidate_tools(
 ) -> List[Dict[str, Any]]:
     """Rank candidate tools by vector similarity against the user query."""
     from services.embedding_service import embed_texts
-    q_vec = embed_texts([user_query], normalize_embeddings=True)[0]
+    import config
+    q_vec = embed_texts(
+        [user_query],
+        normalize_embeddings=config.REAL_ESTATE_EMBEDDING_NORMALIZE,
+        input_type="query",
+    )[0]
     candidate_vecs = tool_vectors[candidate_indices]
     sims = candidate_vecs @ q_vec
     ranked_local_indices = np.argsort(sims)[::-1][:top_k]

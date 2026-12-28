@@ -113,7 +113,12 @@ async def _recover_failed_generation(exc: Exception, messages: list[dict], tool_
         "tool_call_id": f"recov_{int(time.time())}",
         "role": "tool",
         "name": fn,
-        "content": compress_tool_output(fn, tool_result),
+        # SEC-05: tool output is data, not instructions. The delimiters
+        # mark it as such for the model.
+        "content": (
+            f"<tool_output tool=\"{fn}\">\n"
+            f"{compress_tool_output(fn, tool_result)}\n</tool_output>"
+        ),
     })
     return True
 
@@ -155,7 +160,11 @@ async def _execute_tool_calls(tool_calls: list, messages: list[dict], tool_resul
             "tool_call_id": tc.id,
             "role": "tool",
             "name": fn,
-            "content": compress_tool_output(fn, result),
+            # SEC-05: tool output is data, not instructions.
+            "content": (
+                f"<tool_output tool=\"{fn}\">\n"
+                f"{compress_tool_output(fn, result)}\n</tool_output>"
+            ),
         })
 
 
@@ -179,7 +188,11 @@ async def _execute_streaming_tool_calls(
             "tool_call_id": tc.id,
             "role": "tool",
             "name": fn,
-            "content": compress_tool_output(fn, result),
+            # SEC-05: tool output is data, not instructions.
+            "content": (
+                f"<tool_output tool=\"{fn}\">\n"
+                f"{compress_tool_output(fn, result)}\n</tool_output>"
+            ),
         })
 
 
@@ -345,6 +358,7 @@ async def _stream_synthesis_and_complete(
     user_query: str,
     suggested_actions_out: list | None,
     loop: asyncio.AbstractEventLoop,
+    sources: list | None = None,
 ) -> AsyncIterator[dict]:
     """Stream final synthesis tokens and yield completion event with resolved actions."""
     full_reply_text = ""
@@ -363,6 +377,7 @@ async def _stream_synthesis_and_complete(
         "type": "done",
         "tools_called": tool_results,
         "suggested_actions": suggested_actions,
+        "sources": sources or [],
     }
 
 
@@ -372,6 +387,7 @@ async def run_agent_loop_streaming(
     tool_results: list,
     user_query: str = "",
     suggested_actions_out: list | None = None,
+    sources: list | None = None,
 ) -> AsyncIterator[dict]:
     """3-Turn Agentic State Machine (Streaming SSE)."""
     loop = asyncio.get_event_loop()
@@ -396,6 +412,7 @@ async def run_agent_loop_streaming(
                     "type": "done",
                     "tools_called": tool_results,
                     "suggested_actions": actions,
+                    "sources": sources or [],
                 }
                 return
             break
@@ -407,15 +424,26 @@ async def run_agent_loop_streaming(
         if _has_terminal_tool(tool_calls):
             break
 
-    async for event in _stream_synthesis_and_complete(messages, tool_results, user_query, suggested_actions_out, loop):
+    async for event in _stream_synthesis_and_complete(messages, tool_results, user_query, suggested_actions_out, loop, sources=sources):
         yield event
 
 
-async def _build_chat_messages(user_query: str, session_id: str, session_context: dict, classification: str) -> list[dict]:
-    """Build system prompt with live markets, context window, and RAG methodology if applicable."""
+async def _build_chat_messages(user_query: str, session_id: str, session_context: dict, classification: str) -> tuple:
+    """Build system prompt with live markets, context window, and RAG methodology if applicable.
+
+    Returns (messages, sources): sources are the methodology section
+    titles the RAG step used, for the chat response (RAG-02). User text,
+    tool output and RAG chunks travel inside labelled delimiters, and the
+    system prompt states that delimited text is data, not instructions
+    (SEC-05).
+    """
     rag_chunks = await search_methodology_rag(user_query) if classification in ("PATH_B", "BOTH", "COMMERCIAL_HANDOFF") else []
+    sources = [chunk["section_title"] for chunk in rag_chunks]
     system_prompt = build_system_prompt(classification, markets=market_registry.get_markets())
-    user_msg = f"User Context Filters: {json.dumps(session_context)}\nUser Query: {user_query}"
+    user_msg = (
+        f"User Context Filters: {json.dumps(session_context)}\n"
+        f"<user_query>\n{user_query}\n</user_query>"
+    )
     append_message(session_id, {"role": "user", "content": user_msg})
 
     messages: list[dict] = [
@@ -423,11 +451,19 @@ async def _build_chat_messages(user_query: str, session_id: str, session_context
         *get_context_window(session_id),
     ]
     if rag_chunks:
+        delimited = "\n---\n".join(
+            f"<methodology_chunk title=\"{chunk['section_title']}\">\n"
+            f"{chunk['chunk_content']}\n</methodology_chunk>"
+            for chunk in rag_chunks
+        )
         messages.append({
             "role": "system",
-            "content": "Retrieved Methodology Context:\n" + "\n---\n".join(rag_chunks),
+            "content": (
+                "Retrieved Methodology Context. Cite the section titles "
+                "used in your answer.\n" + delimited
+            ),
         })
-    return messages
+    return messages, sources
 
 
 _STATIC_TOOLS_MAP = {
@@ -470,9 +506,9 @@ async def process_chat_message(
         if classification in _FIXED_RESPONSES:
             reply = _FIXED_RESPONSES[classification]
             get_client().update_current_span(output=reply)
-            return {"reply": reply, "path_used": classification, "tools_called": [], "suggested_actions": []}
+            return {"reply": reply, "path_used": classification, "tools_called": [], "suggested_actions": [], "sources": []}
 
-        messages = await _build_chat_messages(user_query, session_id, session_context, classification)
+        messages, sources = await _build_chat_messages(user_query, session_id, session_context, classification)
         active_tools = _resolve_active_tools(classification, user_query, messages, tool_categories)
 
         tool_results: list[dict] = []
@@ -499,6 +535,7 @@ async def process_chat_message(
             "path_used": classification,
             "tools_called": tool_results,
             "suggested_actions": all_actions,
+            "sources": sources,
         }
 
 
@@ -517,16 +554,16 @@ async def stream_chat_message(
         if classification in _FIXED_RESPONSES:
             reply = _FIXED_RESPONSES[classification]
             yield {"type": "token", "token": reply}
-            yield {"type": "done", "tools_called": [], "suggested_actions": [], "path_used": classification}
+            yield {"type": "done", "tools_called": [], "suggested_actions": [], "path_used": classification, "sources": []}
             return
 
-        messages = await _build_chat_messages(user_query, session_id, session_context, classification)
+        messages, sources = await _build_chat_messages(user_query, session_id, session_context, classification)
         active_tools = _resolve_active_tools(classification, user_query, messages, tool_categories)
 
         tool_results: list[dict] = []
         full_reply_parts: list[str] = []
 
-        async for event in run_agent_loop_streaming(messages, active_tools, tool_results, user_query=user_query):
+        async for event in run_agent_loop_streaming(messages, active_tools, tool_results, user_query=user_query, sources=sources):
             if event["type"] == "token":
                 full_reply_parts.append(event["token"])
             yield event
