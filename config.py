@@ -34,6 +34,24 @@ EMBEDDING_API_BASE_URL = os.environ.get(
     "https://johnalbarkaibrahim-sentimentscope.hf.space",
 ).rstrip("/")
 
+# Phase 7: one embedding model for every caller, BGE 768-dim, served by
+# the shared inference service. No per-caller model parameter exists.
+EMBEDDING_MODEL_ALIAS = os.environ.get(
+    "EMBEDDING_MODEL_ALIAS", "bge-base-768-v1")
+EMBEDDING_DIMENSIONS = 768
+
+# Phase 7, RAG-02: the methodology RAG similarity threshold, in one place.
+# It matches the match_re_methodology SQL default of 0.5.
+METHODOLOGY_RAG_THRESHOLD = float(
+    os.environ.get("METHODOLOGY_RAG_THRESHOLD", "0.5"))
+
+# Phase 7, RAG-04: one normalize flag per product. Flipping a flag in
+# config changes ingest and query together for that product.
+# Real estate paths (methodology ingest and search, tool discovery) use
+# False; Amara RAG (KB docs and question) uses True.
+REAL_ESTATE_EMBEDDING_NORMALIZE = False
+AMARA_EMBEDDING_NORMALIZE = True
+
 APP_WRITE_PROJECT_ID = os.environ.get("APP_WRITE_PROJECT_ID", "")
 APP_WRITE_API_ENDPOINT = os.environ.get("APP_WRITE_API_ENDPOINT", "")
 APP_WRITE_API_KEY = os.environ.get("APP_WRITE_API_KEY", "")

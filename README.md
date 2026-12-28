@@ -40,7 +40,7 @@ The telemetry backend utilizes an asynchronous, non-blocking pipeline spanning i
                                                           ▼
                            ┌─────────────────────────────────────────────────────────────┐
                            │          2. DYNAMIC TOOL DISCOVERY (Embedding Engine)       │
-                           │          Model: MiniLM via authenticated inference API     │
+                           │          Model: BGE (bge-base-768-v1) via authenticated inference API     │
                            │          • Filters registry by domain categories            │
                            │          • Cosine similarity ranking on tool descriptions   │
                            │          • Injects Top-3 Tools + Universal Action Tools     │
@@ -76,7 +76,7 @@ The telemetry backend utilizes an asynchronous, non-blocking pipeline spanning i
 ### Pipeline Lifecycle:
 
 1. **Routing & Intent Disambiguation:** Fast-path classifier (`openai/gpt-oss-20b`) categorizes the query into one of 6 pathways (`PATH_A` Live Data, `PATH_B` Methodology/RAG, `BOTH` Hybrid, `GREETING`, `COMMERCIAL_HANDOFF`, `OUT_OF_SCOPE`) and tags domain categories. When a user provides alert monitoring parameters (criteria + email), the router bypasses general retrieval and gates directly to `create_alert_subscription`.
-2. **Context-Aware Dynamic Schema Gating:** To prevent token bloat (saving >75% of prompt tokens), the authenticated MiniLM inference API ranks tool schemas against the user prompt (enriched with conversational history) and exposes strictly the Top-3 relevant tools + universal actions. The app caches tool vectors in memory and requests query vectors from the API.
+2. **Context-Aware Dynamic Schema Gating:** To prevent token bloat (saving >75% of prompt tokens), the authenticated BGE inference API ranks tool schemas against the user prompt (enriched with conversational history) and exposes strictly the Top-3 relevant tools + universal actions. The app caches tool vectors in memory and requests query vectors from the API.
 3. **Autonomous Execution Loop (Max 2 Rounds):** The synthesis engine (`openai/gpt-oss-120b`) generates JSON function call payloads and dispatches them against Supabase PostgREST RPC endpoints. For terminal tools (`create_alert_subscription`, `generate_data_export`, `generate_contact_buttons`, `suggest_actions`), the loop executes immediately in 1 turn, injecting an `_ACTION_DIRECTIVE` to deliver a clean confirmation without regenerating past tables.
 4. **Action Resolver Engine:** Decoupled in `services/action_resolver.py`, the system guarantees that interactive follow-up chips (`suggest_actions`) are always dispatched to the UI even if the LLM omits them in its generation.
 
@@ -187,7 +187,7 @@ Every request and worker job passing through `joule-dynamics-server` is instrume
 ```
 [Trace: chat-session-001]
  ├── [Span: router-classification]      Model: openai/gpt-oss-20b  Tokens: 210  Latency: 148ms
- ├── [Span: dynamic-tool-discovery]    Model: minilm-384-v1 API    Ranked: 19   Latency: remote
+ ├── [Span: dynamic-tool-discovery]    Model: bge-base-768-v1 API    Ranked: 19   Latency: remote
  ├── [Generation: agent-round-1]       Model: openai/gpt-oss-120b Tokens: 480  Latency: 610ms
  │    └── [Tool: get_market_snapshot]  Status: success            Rows: 1      Latency: 45ms
  └── [Generation: agent-synthesis]     Model: openai/gpt-oss-120b Tokens: 320  Latency: 410ms
@@ -313,9 +313,9 @@ EMBEDDING_API_BASE_URL=https://johnalbarkaibrahim-sentimentscope.hf.space
 # ── Groq LPU Inference ──
 GROQ_API_KEY=gsk_your_groq_api_key_here
 GROQ_ROUTE_MODEL=openai/gpt-oss-20b
-GROQ_FALLBACK_ROUTE_MODEL=groq/compound-mini
+GROQ_FALLBACK_ROUTE_MODEL=qwen/qwen3.8-27b
 GROQ_SYNTHESIS_MODEL=openai/gpt-oss-120b
-GROQ_FALLBACK_SYNTHESIS_MODEL=qwen/qwen3.6-27b
+GROQ_FALLBACK_SYNTHESIS_MODEL=qwen/qwen3.8-27b
 
 # ── Supabase Database & Vectors ──
 SUPABASE_URL=https://your-project.supabase.co

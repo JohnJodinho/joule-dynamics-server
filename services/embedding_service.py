@@ -1,4 +1,10 @@
-"""Client for the authenticated remote embedding inference API."""
+"""Client for the authenticated remote embedding inference API.
+
+Single model for every caller (Phase 7): bge-base-768-v1 (BGE), 768 dims,
+served by the shared inference service. Every call sends input_type,
+"query" for user queries and "document" for documents and ingest. A BGE
+call without input_type is never sent: embed_texts raises instead.
+"""
 
 import random
 import time
@@ -8,9 +14,13 @@ from typing import Sequence
 import numpy as np
 import requests
 
+import config
 from config import EMBEDDING_API_BASE_URL, EMBEDDING_MODEL_API_KEY
+# BGE rejects input longer than 2048 characters rather than truncating it,
+# so callers must stay inside the limit. The client enforces it here.
+_MAX_INPUT_CHARS = 2048
+_VALID_INPUT_TYPES = ("query", "document")
 
-MODEL_ALIAS = "minilm-384-v1"
 _session = requests.Session()
 _session.headers.update({
     "Authorization": f"Bearer {EMBEDDING_MODEL_API_KEY}",
@@ -50,27 +60,43 @@ def _model_info() -> dict:
     )
     models = response.json().get("data", [])
     for model in models:
-        if model.get("alias") == MODEL_ALIAS:
+        if model.get("alias") == config.EMBEDDING_MODEL_ALIAS:
             return model
-    raise RuntimeError(f"Embedding API does not expose model {MODEL_ALIAS}")
+    raise RuntimeError(f"Embedding API does not expose model {config.EMBEDDING_MODEL_ALIAS}")
 
 
 def embed_texts(
     texts: str | Sequence[str],
     normalize_embeddings: bool = True,
+    input_type: str | None = None,
 ) -> np.ndarray:
-    """Embed one or more texts, splitting requests by the API's advertised limit."""
+    """Embed one or more texts, splitting requests by the API's advertised limit.
+
+    input_type is required: "query" for user queries, "document" for
+    documents and ingest. A call without it raises instead of sending a
+    request the BGE model would reject with HTTP 400.
+    """
     if isinstance(texts, str):
         texts = [texts]
     texts = list(texts)
     if not texts:
-        return np.empty((0, 384), dtype=np.float32)
+        return np.empty((0, config.EMBEDDING_DIMENSIONS), dtype=np.float32)
     if any(not isinstance(text, str) or not text.strip() for text in texts):
         raise ValueError("texts must contain non-empty strings")
+    if input_type not in _VALID_INPUT_TYPES:
+        raise ValueError(
+            "input_type is required and must be 'query' or 'document'")
+    if any(len(text) > _MAX_INPUT_CHARS for text in texts):
+        raise ValueError(
+            f"texts must be at most {_MAX_INPUT_CHARS} characters each")
 
     model_info = _model_info()
     batch_limit = int(model_info["max_input_texts"])
     dimensions = int(model_info["dimensions"])
+    if dimensions != config.EMBEDDING_DIMENSIONS:
+        raise RuntimeError(
+            f"Embedding API model {config.EMBEDDING_MODEL_ALIAS} reports {dimensions} "
+            f"dimensions, expected {config.EMBEDDING_DIMENSIONS}")
     vectors = []
 
     for start in range(0, len(texts), batch_limit):
@@ -79,14 +105,15 @@ def embed_texts(
             _session.post,
             f"{EMBEDDING_API_BASE_URL}/v1/embeddings",
             json={
-                "model": MODEL_ALIAS,
+                "model": config.EMBEDDING_MODEL_ALIAS,
                 "input": batch,
                 "normalize_embeddings": normalize_embeddings,
+                "input_type": input_type,
             },
             timeout=10,
         )
         result = response.json()
-        if result.get("model") != MODEL_ALIAS or result.get("dimensions") != dimensions:
+        if result.get("model") != config.EMBEDDING_MODEL_ALIAS or result.get("dimensions") != dimensions:
             raise RuntimeError(
                 "Embedding API returned an unexpected model or dimension")
 

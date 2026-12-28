@@ -3,6 +3,12 @@ RAG Chat — v1 API routes.
 
 Endpoints:
   POST /api/v1/rag/chat — Amara Home & Kitchen customer support RAG chat
+  POST /api/v1/rag/refresh — Reload the knowledge base embeddings without a restart
+
+Embedding model (Phase 7): bge-base-768-v1 (BGE), 768 dims, the single
+model for every caller in this backend. Amara embeds its KB docs with
+input_type "document" and user questions with input_type "query", using
+the Amara normalize flag from config.
 """
 import asyncio
 import logging
@@ -14,6 +20,7 @@ from fastapi.responses import JSONResponse
 from groq import Groq
 from pydantic import BaseModel, Field
 
+import config
 from services.embedding_service import embed_texts
 from services.rate_limiter import get_client_ip, limiter
 from kb_docs import KB_DOCS
@@ -23,6 +30,20 @@ logger = logging.getLogger(__name__)
 # BE-02: a RAG turn is capped at 30 seconds end to end. A timeout
 # answers 504, so a hung upstream cannot hold the worker.
 _RAG_TIMEOUT_SECONDS = 30
+
+# Phase 7, RAG-01: a retrieved doc must score at least this similar to
+# the question, or the turn answers that no matching doc was found.
+_SIMILARITY_THRESHOLD = 0.5
+
+# Phase 7, RAG-05: Amara model names, decided 24 Dec 2026.
+_AMARA_PRIMARY_MODEL = "openai/gpt-oss-120b"
+_AMARA_FALLBACK_MODEL = "openai/gpt-oss-20b"
+
+_NO_MATCH_REPLY = (
+    "I could not find a matching document in the Amara knowledge base "
+    "for that question. Please rephrase it, or ask about delivery, "
+    "returns, refunds, tracking, payment, warranty, or store policies."
+)
 
 router = APIRouter(
     prefix="/api/v1/rag",
@@ -38,9 +59,18 @@ def _get_kb_embeddings():
     global _kb_embeddings
     if _kb_embeddings is None:
         _kb_embeddings = embed_texts(
-            [doc["text"] for doc in KB_DOCS], normalize_embeddings=True
+            [doc["text"] for doc in KB_DOCS],
+            normalize_embeddings=config.AMARA_EMBEDDING_NORMALIZE,
+            input_type="document",
         )
     return _kb_embeddings
+
+
+def _reload_kb_embeddings():
+    """Reloads the knowledge base embeddings, used by the refresh endpoint."""
+    global _kb_embeddings
+    _kb_embeddings = None
+    return _get_kb_embeddings()
 
 
 def _get_groq():
@@ -67,18 +97,38 @@ class RagChatRequest(BaseModel):
 
 class RagChatResponse(BaseModel):
     answer: str
+    sources: list = []
 
 
 def _retrieve(question: str, top_k: int = 3) -> list:
-    """Retrieves the top k most relevant knowledge base chunks for a question."""
+    """Retrieves the top k knowledge base chunks scoring at least 0.5 similar.
+
+    Returns a list of dicts with title, text and similarity. Below the
+    threshold the list is empty, so the turn answers that no matching
+    doc was found instead of answering from the least bad docs.
+    """
     kb = _get_kb_embeddings()
-    q_emb = embed_texts([question], normalize_embeddings=True)[0]
+    q_emb = embed_texts(
+        [question],
+        normalize_embeddings=config.AMARA_EMBEDDING_NORMALIZE,
+        input_type="query",
+    )[0]
     sims = kb @ q_emb
     top_idx = sims.argsort()[::-1][:top_k]
-    return [KB_DOCS[i]["text"] for i in top_idx]
+    results = []
+    for i in top_idx:
+        similarity = float(sims[i])
+        if similarity < _SIMILARITY_THRESHOLD:
+            continue
+        results.append({
+            "title": KB_DOCS[i].get("id", f"doc {i}"),
+            "text": KB_DOCS[i]["text"],
+            "similarity": similarity,
+        })
+    return results
 
 
-def _ask_groq(question: str, context: str, model: str = "llama-3.3-70b-versatile") -> str:
+def _ask_groq(question: str, context: str, model: str = _AMARA_PRIMARY_MODEL) -> str:
     """Invokes Groq chat completion with the provided context and system prompt."""
     client = _get_groq()
     resp = client.chat.completions.create(
@@ -102,26 +152,30 @@ class _UpstreamUnavailable(Exception):
     """Raised when both Groq models fail, so the route answers 503."""
 
 
-def _run_rag(question: str) -> str:
+def _run_rag(question: str) -> tuple:
     """Blocking RAG work: retrieve context, ask Groq with one fallback.
 
     Runs in a worker thread under the 30 second route timeout (BE-02).
+    Returns (answer, sources): the titles of the docs the answer used.
+    A question with no doc above the similarity threshold answers with
+    the no-match reply and no Groq call.
     """
     try:
-        context_chunks = _retrieve(question)
+        retrieved = _retrieve(question)
     except Exception as exc:
         logger.error(f"Embedding service failed for RAG chat: {exc}")
         raise _EmbeddingUnavailable() from exc
-    context = "\n".join(context_chunks)
+    if not retrieved:
+        return _NO_MATCH_REPLY, []
+    sources = [item["title"] for item in retrieved]
+    context = "\n".join(item["text"] for item in retrieved)
     try:
-        return _ask_groq(question, context,
-                         model="llama-3.3-70b-versatile")
+        return _ask_groq(question, context, model=_AMARA_PRIMARY_MODEL), sources
     except Exception as primary_err:
         logger.warning(
             f"Primary model failed for RAG chat: {primary_err}. Falling back.")
         try:
-            return _ask_groq(question, context,
-                             model="llama-3.1-8b-instant")
+            return _ask_groq(question, context, model=_AMARA_FALLBACK_MODEL), sources
         except Exception as fallback_err:
             logger.error(f"Fallback model also failed: {fallback_err}")
             raise _UpstreamUnavailable() from fallback_err
@@ -155,7 +209,7 @@ async def rag_chat(req: RagChatRequest, request: Request):
                                "retryable": True}},
         )
     try:
-        answer = await asyncio.wait_for(
+        answer, sources = await asyncio.wait_for(
             asyncio.to_thread(_run_rag, req.question),
             timeout=_RAG_TIMEOUT_SECONDS,
         )
@@ -179,4 +233,27 @@ async def rag_chat(req: RagChatRequest, request: Request):
             content={"error": {"code": "UPSTREAM_UNAVAILABLE",
                                "message": "The AI service is temporarily unavailable.", "retryable": True}},
         )
-    return RagChatResponse(answer=answer)
+    return RagChatResponse(answer=answer, sources=sources)
+
+
+@router.post(
+    "/refresh",
+    responses={
+        503: {"description": "AI service unavailable"},
+        500: {"description": "Unexpected server error"},
+    },
+    summary="Reload the Amara knowledge base embeddings without a restart",
+)
+async def rag_refresh():
+    """Reloads the Amara KB embeddings so a KB edit appears without a restart."""
+    try:
+        embeddings = await asyncio.to_thread(_reload_kb_embeddings)
+    except Exception as exc:
+        logger.error(f"KB refresh failed: {exc}")
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"error": {"code": "EMBEDDING_SERVICE_UNAVAILABLE",
+                               "message": "The search service is temporarily unavailable.", "retryable": True}},
+        )
+    return {"reloaded": True, "documents": len(KB_DOCS),
+            "dimensions": int(embeddings.shape[1]) if hasattr(embeddings, "shape") else None}
