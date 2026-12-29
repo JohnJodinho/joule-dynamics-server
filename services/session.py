@@ -23,10 +23,11 @@ import hashlib
 import hmac
 import secrets
 import string
+import time
 from datetime import datetime, timedelta, timezone
 
 import config
-from services.observability import setup_logger
+from services.observability import log_db_call, setup_logger
 from services.supabase_service import supabase_admin
 
 logger = setup_logger(__name__)
@@ -87,38 +88,113 @@ def _is_expired(row: dict, now: datetime) -> bool:
 
 def _fetch_row(session_id: str):
     """Returns the sessions row for `session_id`, or None when absent."""
-    res = (
-        supabase_admin.table(_TABLE)
-        .select("id,messages,created_at,updated_at,expires_at")
-        .eq("id", session_id)
-        .execute()
-    )
+    started = time.monotonic()
+    try:
+        res = (
+            supabase_admin.table(_TABLE)
+            .select("id,messages,created_at,updated_at,expires_at")
+            .eq("id", session_id)
+            .execute()
+        )
+    except Exception as e:
+        log_db_call(
+            logger,
+            db_call="table:sessions",
+            operation="select",
+            table=_TABLE,
+            latency_ms=(time.monotonic() - started) * 1000,
+            rows_returned=0,
+            status="error",
+            error=str(e)[:500],
+            args_keys=["session_id"],
+        )
+        raise
     rows = res.data or []
+    log_db_call(
+        logger,
+        db_call="table:sessions",
+        operation="select",
+        table=_TABLE,
+        latency_ms=(time.monotonic() - started) * 1000,
+        rows_returned=len(rows),
+        status="ok",
+        args_keys=["session_id"],
+    )
     return rows[0] if rows else None
 
 
 def _insert_row(session_id: str, messages: list, now: datetime) -> None:
     """Inserts a fresh row for `session_id`."""
-    supabase_admin.table(_TABLE).insert(
-        {
-            "id": session_id,
-            "messages": messages,
-            "created_at": now.isoformat(),
-            "updated_at": now.isoformat(),
-            "expires_at": _expiry(now).isoformat(),
-        }
-    ).execute()
+    started = time.monotonic()
+    try:
+        supabase_admin.table(_TABLE).insert(
+            {
+                "id": session_id,
+                "messages": messages,
+                "created_at": now.isoformat(),
+                "updated_at": now.isoformat(),
+                "expires_at": _expiry(now).isoformat(),
+            }
+        ).execute()
+    except Exception as e:
+        log_db_call(
+            logger,
+            db_call="table:sessions",
+            operation="insert",
+            table=_TABLE,
+            latency_ms=(time.monotonic() - started) * 1000,
+            rows_returned=0,
+            status="error",
+            error=str(e)[:500],
+            args_keys=["session_id", "messages", "now"],
+        )
+        raise
+    log_db_call(
+        logger,
+        db_call="table:sessions",
+        operation="insert",
+        table=_TABLE,
+        latency_ms=(time.monotonic() - started) * 1000,
+        rows_returned=1,
+        status="ok",
+        args_keys=["session_id", "messages", "now"],
+    )
 
 
 def _update_row(session_id: str, messages: list, now: datetime) -> None:
     """Replaces the message list and refreshes the expiry of a live row."""
-    supabase_admin.table(_TABLE).update(
-        {
-            "messages": messages,
-            "updated_at": now.isoformat(),
-            "expires_at": _expiry(now).isoformat(),
-        }
-    ).eq("id", session_id).execute()
+    started = time.monotonic()
+    try:
+        supabase_admin.table(_TABLE).update(
+            {
+                "messages": messages,
+                "updated_at": now.isoformat(),
+                "expires_at": _expiry(now).isoformat(),
+            }
+        ).eq("id", session_id).execute()
+    except Exception as e:
+        log_db_call(
+            logger,
+            db_call="table:sessions",
+            operation="update",
+            table=_TABLE,
+            latency_ms=(time.monotonic() - started) * 1000,
+            rows_returned=0,
+            status="error",
+            error=str(e)[:500],
+            args_keys=["session_id", "messages", "now"],
+        )
+        raise
+    log_db_call(
+        logger,
+        db_call="table:sessions",
+        operation="update",
+        table=_TABLE,
+        latency_ms=(time.monotonic() - started) * 1000,
+        rows_returned=1,
+        status="ok",
+        args_keys=["session_id", "messages", "now"],
+    )
 
 
 def issue_session_id() -> str:

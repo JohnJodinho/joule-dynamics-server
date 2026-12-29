@@ -1,5 +1,5 @@
 """
-Dynamic Market Registry — the authoritative source of tracked markets.
+Dynamic Market Registry, the authoritative source of tracked markets.
 
 Fetches the live market list from Supabase at startup (and on demand) and
 caches it in-memory. All downstream consumers (prompts, tools, fallback
@@ -7,7 +7,7 @@ strings) read from this registry rather than hardcoded strings.
 """
 
 import time
-from services.observability import setup_logger
+from services.observability import log_db_call, setup_logger
 
 logger = setup_logger(__name__)
 
@@ -34,7 +34,7 @@ class MarketRegistry:
     def get_markets(self) -> list[str]:
         """
         Return the cached market list synchronously.
-        Never blocks on a network call — always instant.
+        Never blocks on a network call, always instant.
         Falls back to the bootstrap list before first successful refresh.
         """
         if not self._initialized:
@@ -59,8 +59,33 @@ class MarketRegistry:
         try:
             from services.supabase_service import supabase as _supabase
 
-            res = _supabase.rpc("get_tracked_markets", {}).execute()
+            started = time.monotonic()
+            try:
+                res = _supabase.rpc("get_tracked_markets", {}).execute()
+            except Exception as rpc_exc:
+                log_db_call(
+                    logger,
+                    db_call="get_tracked_markets",
+                    operation="rpc",
+                    table="",
+                    latency_ms=(time.monotonic() - started) * 1000,
+                    rows_returned=0,
+                    status="error",
+                    error=str(rpc_exc)[:500],
+                    args_keys=[],
+                )
+                raise
             raw: list[dict] = res.data or []
+            log_db_call(
+                logger,
+                db_call="get_tracked_markets",
+                operation="rpc",
+                table="",
+                latency_ms=(time.monotonic() - started) * 1000,
+                rows_returned=len(raw),
+                status="ok",
+                args_keys=[],
+            )
 
             markets: list[str] = [
                 row["market"].strip()
@@ -74,11 +99,11 @@ class MarketRegistry:
                 self._markets = markets
                 self._last_fetched = time.time()
                 self._initialized = True
-                logger.info(f"[market_registry] Refreshed — active markets: {markets}")
+                logger.info(f"[market_registry] Refreshed, active markets: {markets}")
                 self._invalidate_tool_embeddings()
             else:
                 logger.warning(
-                    "[market_registry] RPC returned no markets — retaining last known list."
+                    "[market_registry] RPC returned no markets, retaining last known list."
                 )
                 if not self._initialized:
                     self._markets = list(_BOOTSTRAP_FALLBACK)
@@ -108,7 +133,7 @@ class MarketRegistry:
         try:
             from services import tools as _tools
             _tools._TOOL_EMBEDDINGS = None
-            logger.info("[market_registry] Tool embedding cache invalidated — will rebuild on next query.")
+            logger.info("[market_registry] Tool embedding cache invalidated, will rebuild on next query.")
         except Exception as exc:
             logger.warning(f"[market_registry] Could not invalidate tool embeddings: {exc}")
 

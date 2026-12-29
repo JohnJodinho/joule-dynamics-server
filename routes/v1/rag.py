@@ -1,9 +1,9 @@
 """
-RAG Chat — v1 API routes.
+RAG Chat, v1 API routes.
 
 Endpoints:
-  POST /api/v1/rag/chat — Amara Home & Kitchen customer support RAG chat
-  POST /api/v1/rag/refresh — Reload the knowledge base embeddings without a restart
+  POST /api/v1/rag/chat: Amara Home & Kitchen customer support RAG chat
+  POST /api/v1/rag/refresh: Reload the knowledge base embeddings without a restart
 
 Embedding model (Phase 7): bge-base-768-v1 (BGE), 768 dims, the single
 model for every caller in this backend. Amara embeds its KB docs with
@@ -11,7 +11,6 @@ input_type "document" and user questions with input_type "query", using
 the Amara normalize flag from config.
 """
 import asyncio
-import logging
 import os
 from typing import Optional
 
@@ -22,10 +21,15 @@ from pydantic import BaseModel, Field
 
 import config
 from services.embedding_service import embed_texts
+from services.groq_client import groq_call_sync
+from services.observability import setup_logger
 from services.rate_limiter import get_client_ip, limiter
 from kb_docs import KB_DOCS
 
-logger = logging.getLogger(__name__)
+# Phase 2 workstream 3.2: the Amara route logs through setup_logger,
+# like every other service, so its records reach app_logs instead of
+# stopping at stderr.
+logger = setup_logger(__name__)
 
 # BE-02: a RAG turn is capped at 30 seconds end to end. A timeout
 # answers 504, so a hung upstream cannot hold the worker.
@@ -47,7 +51,7 @@ _NO_MATCH_REPLY = (
 
 router = APIRouter(
     prefix="/api/v1/rag",
-    tags=["RAG Chat — v1"],
+    tags=["RAG Chat v1"],
 )
 
 _kb_embeddings = None
@@ -82,7 +86,7 @@ def _get_groq():
 
 
 SYSTEM_PROMPT = """You are the customer support assistant for Amara Home & Kitchen, an online kitchenware and home-goods retailer.
-Answer ONLY using the information provided below. Keep answers short — 2-4 sentences.
+Answer ONLY using the information provided below. Keep answers short, 2-4 sentences.
 If the answer isn't in the information provided, say you'll connect them with a human team member rather than guessing.
 Never invent policies, prices, or timelines that aren't in the information.
 
@@ -131,15 +135,23 @@ def _retrieve(question: str, top_k: int = 3) -> list:
 
 
 def _ask_groq(question: str, context: str, model: str = _AMARA_PRIMARY_MODEL) -> str:
-    """Invokes Groq chat completion with the provided context and system prompt."""
-    client = _get_groq()
-    resp = client.chat.completions.create(
+    """Invokes Groq chat completion with the provided context and system prompt.
+
+    Phase 2 workstream 3.2: the call goes through groq_call_sync, the
+    synchronous form of the groq_call wrapper, so the Amara model,
+    latency, token usage and remaining quota land in app_logs as a
+    [groq_call] row. The client still comes from _get_groq, so the
+    route keeps its lazy client and its primary to fallback sequence
+    in _run_rag is unchanged.
+    """
+    resp = groq_call_sync(
         model=model,
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT.format(
                 context=context)},
             {"role": "user", "content": question},
         ],
+        client=_get_groq(),
         temperature=0.2,
         # BE-06: same seed and top_p as the real-estate synthesis path.
         seed=42,

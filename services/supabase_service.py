@@ -1,9 +1,11 @@
+import json
 import os
 import re
+import time
 from datetime import date as dt_date
 from supabase import create_client, Client
 from services.embedding_service import aembed_texts, stored_embedding_dims
-from services.observability import setup_logger
+from services.observability import log_db_call, setup_logger
 import config
 from config import SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY
 
@@ -366,24 +368,66 @@ _TOOL_NORMALIZERS = {
 }
 
 
-async def _call_supabase_rpc(func_name: str, clean_args: dict) -> dict:
-    """Invokes Supabase RPC with cleaned parameters and formats response."""
+# Principal table each tool RPC reads, for the per-call database rows.
+# Most RPCs span several tables or a view; those map to empty, per the
+# Phase 1 section D design, rather than naming a table they barely touch.
+_RPC_PRINCIPAL_TABLE = {
+    "get_property_snapshot": "properties",
+    "get_property_detail": "properties",
+    "get_market_trend": "rate_history",
+    "get_property_rate_changes": "rate_history",
+    "get_market_rate_changes": "rate_history",
+    "get_recently_changed_tracking": "properties",
+    "match_re_methodology": "re_knowledge_base",
+}
+
+
+def _rows_returned(raw) -> int:
+    """Row count for a database payload: a list counts its items, a
+    JSON object counts 1 when it carries a payload and 0 when empty."""
+    if raw is None:
+        return 0
+    if isinstance(raw, list):
+        return len(raw)
+    if isinstance(raw, dict):
+        data = raw.get("data")
+        if isinstance(data, list):
+            return len(data)
+        return 1 if raw else 0
+    return 1
+
+
+def _payload_bytes(raw) -> int:
     try:
-        query_params = {k: v for k, v in clean_args.items() if v is not None}
+        return len(json.dumps(raw, default=str))
+    except (TypeError, ValueError):
+        return 0
+
+
+async def _call_supabase_rpc(func_name: str, clean_args: dict) -> dict:
+    """Invokes Supabase RPC with cleaned parameters and formats response.
+
+    Logs one database row per call (Phase 2 workstream 3.1): the RPC
+    name, the principal table, latency around .execute(), the row
+    count, and the parameter names only, never the values.
+    """
+    query_params = {k: v for k, v in clean_args.items() if v is not None}
+    started = time.monotonic()
+    try:
         res = supabase.rpc(func_name, query_params).execute()
-        raw = res.data
-
-        if raw is None:
-            return {"status": "success", "data": []}
-
-        if isinstance(raw, dict):
-            if "status" not in raw:
-                raw["status"] = "success"
-            return raw
-
-        return {"status": "success", "data": raw}
-
     except Exception as e:
+        latency_ms = (time.monotonic() - started) * 1000
+        log_db_call(
+            logger,
+            db_call=func_name,
+            operation="rpc",
+            table=_RPC_PRINCIPAL_TABLE.get(func_name, ""),
+            latency_ms=latency_ms,
+            rows_returned=0,
+            status="error",
+            error=str(e)[:500],
+            args_keys=query_params.keys(),
+        )
         err_msg = str(e)
         if "PGRST202" in err_msg:
             return {
@@ -391,6 +435,29 @@ async def _call_supabase_rpc(func_name: str, clean_args: dict) -> dict:
                 "message": f"Tool argument schema mismatch for '{func_name}'. Ensure parameters strictly match pulse_ai_revamped_rpcs.sql."
             }
         return {"status": "error", "message": err_msg}
+    latency_ms = (time.monotonic() - started) * 1000
+    raw = res.data
+    log_db_call(
+        logger,
+        db_call=func_name,
+        operation="rpc",
+        table=_RPC_PRINCIPAL_TABLE.get(func_name, ""),
+        latency_ms=latency_ms,
+        rows_returned=_rows_returned(raw),
+        status="ok",
+        args_keys=query_params.keys(),
+        payload_bytes=_payload_bytes(raw),
+    )
+
+    if raw is None:
+        return {"status": "success", "data": []}
+
+    if isinstance(raw, dict):
+        if "status" not in raw:
+            raw["status"] = "success"
+        return raw
+
+    return {"status": "success", "data": raw}
 
 
 async def execute_tool_rpc(func_name: str, args: dict) -> dict:
@@ -424,26 +491,51 @@ async def search_methodology_rag(query: str, top_k: int = 3) -> list:
     vector is not 768-dim are skipped and logged (RAG-03 query-time size
     check), so one stale row cannot poison the answer.
     """
+    # BE-05: embed off the event loop, so a slow embedding call
+    # cannot stall other chat turns sharing this worker.
     try:
-        # BE-05: embed off the event loop, so a slow embedding call
-        # cannot stall other chat turns sharing this worker.
         vector = (await aembed_texts(
             query,
             normalize_embeddings=config.REAL_ESTATE_EMBEDDING_NORMALIZE,
             input_type="query",
         ))[0].tolist()
-        res = supabase.rpc(
-            "match_re_methodology",
-            {
-                "query_embedding": vector,
-                "match_threshold": config.METHODOLOGY_RAG_THRESHOLD,
-                "match_count": top_k
-            }
-        ).execute()
-        rows = res.data or []
     except Exception as e:
         logger.error(f"Methodology RAG retrieval failed: {e}")
         return []
+    rpc_args = {
+        "query_embedding": vector,
+        "match_threshold": config.METHODOLOGY_RAG_THRESHOLD,
+        "match_count": top_k,
+    }
+    started = time.monotonic()
+    try:
+        res = supabase.rpc("match_re_methodology", rpc_args).execute()
+        rows = res.data or []
+    except Exception as e:
+        log_db_call(
+            logger,
+            db_call="match_re_methodology",
+            operation="rpc",
+            table="re_knowledge_base",
+            latency_ms=(time.monotonic() - started) * 1000,
+            rows_returned=0,
+            status="error",
+            error=str(e)[:500],
+            args_keys=rpc_args.keys(),
+        )
+        logger.error(f"Methodology RAG retrieval failed: {e}")
+        return []
+    log_db_call(
+        logger,
+        db_call="match_re_methodology",
+        operation="rpc",
+        table="re_knowledge_base",
+        latency_ms=(time.monotonic() - started) * 1000,
+        rows_returned=len(rows),
+        status="ok",
+        args_keys=rpc_args.keys(),
+        payload_bytes=_payload_bytes(rows),
+    )
     results = [
         {
             "section_title": item.get("section_title", ""),
@@ -453,7 +545,9 @@ async def search_methodology_rag(query: str, top_k: int = 3) -> list:
         for item in rows
     ]
     if not results:
+        _log_methodology_retrieval(results, [])
         return results
+    started = time.monotonic()
     try:
         check = supabase.table("re_knowledge_base").select(
             "section_title, embedding").in_(
@@ -464,8 +558,31 @@ async def search_methodology_rag(query: str, top_k: int = 3) -> list:
             for row in (check.data or [])
         }
     except Exception as e:
+        log_db_call(
+            logger,
+            db_call="table:re_knowledge_base",
+            operation="select",
+            table="re_knowledge_base",
+            latency_ms=(time.monotonic() - started) * 1000,
+            rows_returned=0,
+            status="error",
+            error=str(e)[:500],
+            args_keys=["section_title"],
+        )
         logger.error(f"Methodology RAG dimension check failed: {e}")
+        _log_methodology_retrieval(results, results)
         return results
+    log_db_call(
+        logger,
+        db_call="table:re_knowledge_base",
+        operation="select",
+        table="re_knowledge_base",
+        latency_ms=(time.monotonic() - started) * 1000,
+        rows_returned=len(check.data or []),
+        status="ok",
+        args_keys=["section_title"],
+        payload_bytes=_payload_bytes(check.data or []),
+    )
     kept = []
     for row in results:
         dims = stored_dims.get(row["section_title"])
@@ -476,4 +593,26 @@ async def search_methodology_rag(query: str, top_k: int = 3) -> list:
                 dims, config.EMBEDDING_DIMENSIONS, row["section_title"])
             continue
         kept.append(row)
+    _log_methodology_retrieval(results, kept)
     return kept
+
+
+def _log_methodology_retrieval(retrieved: list, kept: list) -> None:
+    """One retrieval row per methodology turn (Phase 2 workstream 3.2):
+    the chunk titles and similarity values the turn retrieved, and how
+    many survived the dimension check. The failure row stays in the
+    caller: a retrieval failure logs an error, not this row."""
+    logger.info(
+        "[rag] methodology_retrieval",
+        extra={"details": {
+            "retrieved": len(retrieved),
+            "kept": len(kept),
+            "chunks": [
+                {
+                    "section_title": row.get("section_title", ""),
+                    "similarity": row.get("similarity"),
+                }
+                for row in kept
+            ],
+        }},
+    )

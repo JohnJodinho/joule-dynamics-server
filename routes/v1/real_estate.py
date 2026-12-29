@@ -1,10 +1,10 @@
 """
-Real Estate Intelligence Layer — v1 API routes.
+Real Estate Intelligence Layer, v1 API routes.
 
 Endpoints:
-  POST /api/v1/real-estate/chat          — non-streaming JSON response (backwards compat)
-  POST /api/v1/real-estate/chat/stream   — SSE streaming response (preferred)
-  GET  /api/v1/real-estate/chat/starters — suggested prompt starters
+  POST /api/v1/real-estate/chat:          non-streaming JSON response (backwards compat)
+  POST /api/v1/real-estate/chat/stream:   SSE streaming response (preferred)
+  GET  /api/v1/real-estate/chat/starters: suggested prompt starters
 """
 import asyncio
 import json
@@ -27,7 +27,7 @@ from services.session import (
     verify_session_token,
 )
 from services.supabase_service import supabase_admin
-from services.observability import set_session_id, setup_logger
+from services.observability import reset_db_counter, set_session_id, setup_logger
 
 logger = setup_logger(__name__)
 
@@ -37,7 +37,7 @@ _CHAT_TIMEOUT_SECONDS = 30
 
 router = APIRouter(
     prefix="/api/v1/real-estate",
-    tags=["Real Estate Intelligence Layer — v1"],
+    tags=["Real Estate Intelligence Layer v1"],
 )
 
 
@@ -264,6 +264,11 @@ async def get_session_history(
 )
 async def handle_real_estate_chat(payload: ChatRequest, request: Request):
     """Handles non-streaming conversational turns for backward compatibility."""
+    # Phase 2 workstream 3.1: start the per-request database counter
+    # before the session lookup, so the liveness SELECT counts toward
+    # this turn. The summary row is logged at the end of
+    # process_chat_message.
+    reset_db_counter()
     try:
         raw_id = _resolve_session_id(request, payload.session_id)
     except Exception:
@@ -318,7 +323,7 @@ async def handle_real_estate_chat(payload: ChatRequest, request: Request):
 
 @router.post(
     "/chat/stream",
-    summary="Send a message to Pulse AI — receives Server-Sent Events stream",
+    summary="Send a message to Pulse AI, receives Server-Sent Events stream",
     response_class=StreamingResponse,
     responses={
         200: {
@@ -330,6 +335,10 @@ async def handle_real_estate_chat(payload: ChatRequest, request: Request):
 )
 async def handle_real_estate_chat_stream(payload: ChatRequest, request: Request):
     """SSE streaming endpoint providing status, tool calls, and text tokens."""
+    # Phase 2 workstream 3.1: start the per-request database counter
+    # before the session lookup, as in the non-streaming handler. The
+    # summary row is logged at the end of stream_chat_message.
+    reset_db_counter()
     try:
         raw_id = _resolve_session_id(request, payload.session_id)
     except Exception:
