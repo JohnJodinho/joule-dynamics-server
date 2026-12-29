@@ -9,7 +9,7 @@ Endpoints:
 import asyncio
 import json
 import logging
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 from fastapi import APIRouter, Query, Request, Response, status
@@ -435,6 +435,75 @@ def _parse_ids(raw: Optional[str]) -> Optional[List[str]]:
     return ids or None
 
 
+def _gone_listings(
+    market: Optional[str],
+    platform: Optional[str],
+    bedrooms: Optional[int],
+    is_active: Optional[bool],
+    ids: Optional[List[str]],
+) -> List[Dict[str, Any]]:
+    """FE-35 fix round 1: target properties with no rate_history row in
+    the last 24 hours, named so the reporting strip can state the basis
+    and name the gone listings.
+
+    The target set uses the same filters as the get_dashboard_kpis RPC,
+    so the list matches the KPI tracked count the strip is compared
+    against. A property that reported in the last 24 hours is not gone.
+    No DDL: this reads the existing tables through the service client.
+    """
+    props_query = supabase_admin.table("properties").select("id, name, market")
+    if market is not None:
+        props_query = props_query.eq("market", market)
+    if platform is not None:
+        props_query = props_query.eq("platform", platform)
+    if bedrooms is not None:
+        props_query = props_query.eq("bedrooms", bedrooms)
+    if is_active is not None:
+        props_query = props_query.eq("is_active", is_active)
+    if ids is not None:
+        props_query = props_query.in_("id", ids)
+    props = props_query.execute().data or []
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+    recent = (
+        supabase_admin.table("rate_history")
+        .select("property_id")
+        .gte("created_at", cutoff)
+        .limit(10000)
+        .execute()
+    ).data or []
+    reported = {row.get("property_id") for row in recent}
+    gone = [
+        {"id": p.get("id"), "name": p.get("name"), "market": p.get("market")}
+        for p in props
+        if p.get("id") not in reported
+    ]
+    gone.sort(key=lambda g: ((g.get("market") or ""), (g.get("name") or "")))
+    return gone
+
+
+def _last_seen_avg(market_name: str) -> tuple[Optional[float], int]:
+    """FE-37 fix round 1: the last seen average for one market, from the
+    get_market_averages RPC Pulse already uses, so the card and Pulse
+    agree. The RPC takes the latest priced row per active property from
+    v_rate_volatility, so a market whose latest rows all carry no rate
+    (Lagos) still has a rate. Returns (average or None, priced count).
+    """
+    try:
+        res = supabase_admin.rpc(
+            "get_market_averages", {"market_param": market_name}
+        ).execute()
+    except Exception as exc:  # noqa: BLE001 - one market must not break the list
+        logger.warning("get_market_averages failed for %s: %s", market_name, exc)
+        return None, 0
+    data = res.data or {}
+    if not isinstance(data, dict):
+        return None, 0
+    raw_avg = data.get("avg_nightly_rate")
+    avg = float(raw_avg) if raw_avg is not None else None
+    priced = int(data.get("active_properties_with_rates") or 0)
+    return avg, priced
+
+
 @router.get(
     "/dashboard/kpis",
     summary="Dashboard KPIs for the current filters (service role read)",
@@ -472,7 +541,18 @@ async def get_dashboard_kpis(
         res = supabase_admin.rpc("get_dashboard_kpis", params).execute()
     except Exception as exc:
         return _dashboard_error(exc)
-    return res.data
+    data = res.data
+    # FE-35 fix round 1: name the listings that did not report in the
+    # last 24 hours, so the strip can state the basis and name the gone
+    # listings. A failure here must not break the KPI call; the frontend
+    # falls back to the row based counts it already computes.
+    try:
+        gone = _gone_listings(market, platform, bedrooms, is_active, ids)
+        if isinstance(data, dict) and isinstance(data.get("real_estate"), dict):
+            data["real_estate"]["gone_listings"] = gone
+    except Exception as exc:  # noqa: BLE001 - KPI must survive this
+        logger.warning("gone_listings failed: %s", exc)
+    return data
 
 
 def _default_date_window(
@@ -678,10 +758,16 @@ async def get_dashboard_markets():
         name = (row.get("market") or "").strip()
         if not name:
             continue
+        # FE-37 fix round 1: the last seen average from the
+        # get_market_averages RPC, so a market whose latest rows all
+        # carry no rate still shows a rate on its card.
+        last_seen_avg, priced = _last_seen_avg(name)
         markets.append({
             "market": name,
             "country": _MARKET_COUNTRIES.get(name, "Other"),
             "active_properties": row.get("active_properties"),
+            "last_seen_avg": last_seen_avg,
+            "priced_properties": priced,
         })
     markets.sort(key=lambda m: m["market"])
     return markets
