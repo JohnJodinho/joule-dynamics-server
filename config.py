@@ -69,6 +69,18 @@ CHAT_MAX_CONCURRENT_TURNS = _parse_int_env(
 CHAT_ADMISSION_RETRY_AFTER_SECONDS = _parse_int_env(
     "CHAT_ADMISSION_RETRY_AFTER_SECONDS", 30)
 
+# Amara gate (John's decision 29 Dec 2026: "Amara gets its own gate
+# as well"): the Amara RAG route shares the chat Groq quotas through
+# a direct client, so it gets its own admission semaphore,
+# independent of the chat gate. Defaults to 1 concurrent Amara turn.
+# RAG_ADMISSION_RETRY_AFTER_SECONDS is the fallback N for the
+# try-again message when no running turn is tracked (defensive only;
+# normally N comes from the running turn's remaining route budget).
+RAG_MAX_CONCURRENT_TURNS = _parse_int_env(
+    "RAG_MAX_CONCURRENT_TURNS", 1)
+RAG_ADMISSION_RETRY_AFTER_SECONDS = _parse_int_env(
+    "RAG_ADMISSION_RETRY_AFTER_SECONDS", 30)
+
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
 EMBEDDING_MODEL_API_KEY = os.environ.get(

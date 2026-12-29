@@ -23,6 +23,13 @@ import config
 from services.embedding_service import embed_texts
 from services.groq_client import groq_call_sync
 from services.observability import setup_logger
+from services.rag_admission import (
+    RagTurnBusy,
+    log_rag_admission_rejection,
+    rag_admission_message,
+    rag_turn_busy,
+    rag_turn_slot,
+)
 from services.rate_limiter import get_client_ip, limiter
 from kb_docs import KB_DOCS
 
@@ -198,6 +205,31 @@ def _run_rag(question: str) -> tuple:
             raise _UpstreamUnavailable() from fallback_err
 
 
+def _rag_busy_response(retry_after_seconds: int) -> JSONResponse:
+    """The 429 answer for an Amara turn that arrives while another
+    turn holds the admission slot. Answered immediately, with a
+    Retry-After header carrying the same N seconds as the message.
+    Writes no log row: the caller logs, or the gate already did."""
+    return JSONResponse(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        headers={"Retry-After": str(retry_after_seconds)},
+        content={"error": {
+            "code": "RAG_BUSY",
+            "message": rag_admission_message(retry_after_seconds),
+            "retryable": True,
+        }},
+    )
+
+
+def _rag_admission_rejection_response(
+        retry_after_seconds: int) -> JSONResponse:
+    """The 429 answer from the probe path. Logs exactly one [rag]
+    admission_rejected row; the gate logs its own row only when it
+    raises, so a turn answered here is never logged twice."""
+    log_rag_admission_rejection(retry_after_seconds)
+    return _rag_busy_response(retry_after_seconds)
+
+
 @router.post(
     "/chat",
     response_model=RagChatResponse,
@@ -211,6 +243,13 @@ def _run_rag(question: str) -> tuple:
 )
 async def rag_chat(req: RagChatRequest, request: Request):
     """Answers customer queries based on the Amara Home & Kitchen knowledge base."""
+    # Amara gate (John's decision 29 Dec 2026: "Amara gets its own
+    # gate as well"): the probe runs first, so a rejected turn does
+    # no work and does not consume the per-IP rate limit. The slot
+    # below guards the race between the probe and the work.
+    busy, retry_after = rag_turn_busy()
+    if busy:
+        return _rag_admission_rejection_response(retry_after)
     # Same rate limit check as the real estate chat routes (SEC-04). The
     # RAG route has no session id, so the caller IP is the key. A per key
     # daily cap that cannot be reset by rotating session ids waits for the
@@ -226,10 +265,15 @@ async def rag_chat(req: RagChatRequest, request: Request):
                                "retryable": True}},
         )
     try:
-        answer, sources = await asyncio.wait_for(
-            asyncio.to_thread(_run_rag, req.question),
-            timeout=_RAG_TIMEOUT_SECONDS,
-        )
+        async with rag_turn_slot():
+            answer, sources = await asyncio.wait_for(
+                asyncio.to_thread(_run_rag, req.question),
+                timeout=_RAG_TIMEOUT_SECONDS,
+            )
+    except RagTurnBusy as exc:
+        # Race between the probe and the slot: the gate already
+        # logged its row, so answer 429 without logging again.
+        return _rag_busy_response(exc.retry_after_seconds)
     except asyncio.TimeoutError:
         logger.warning(f"RAG chat timed out after {_RAG_TIMEOUT_SECONDS}s")
         return JSONResponse(
