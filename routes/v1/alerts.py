@@ -304,23 +304,43 @@ async def trigger_cleanup_alerts(request: Request):
 
 @router.post("/internal/check-scheduler-heartbeat")
 async def trigger_scheduler_heartbeat_check(request: Request):
-    """Internal endpoint: Tier 3 missed-run check (item 2.4).
+    """Internal endpoint: Tier 3 operator checks (items 2.4 and WS7).
 
-    Flags by operator email when no successful worker heartbeat row
-    exists in the last 2 hours. Answers 200 when a heartbeat was seen,
-    502 when runs are missed (the notice was sent, or was already sent
-    inside the window) or when the check itself failed, so a scheduled
-    check run fails visibly instead of going green on a missed run.
-    Secured by X-Internal-Key header.
+    Runs the missed-run check plus the three streak checks
+    (background sends, embedding, Supabase) in one call. Answers
+    200 when nothing flagged, 502 when any check flagged (a notice
+    was sent, or was already sent inside its window) or when a check
+    itself failed, so a scheduled check run fails visibly instead of
+    going green on a missed run. Secured by X-Internal-Key header.
     """
     if not _is_internal_authorized(request):
         return JSONResponse(status_code=status.HTTP_403_FORBIDDEN, content={"error": "Forbidden"})
 
-    from services.operator_alerts import check_missed_worker_runs
-    result = await check_missed_worker_runs()
+    from services.operator_alerts import check_operator_alerts
+    result = await check_operator_alerts()
     if result.get("status") == "ok":
         return JSONResponse(status_code=status.HTTP_200_OK, content=result)
     return JSONResponse(status_code=status.HTTP_502_BAD_GATEWAY, content=result)
+
+
+@router.post("/internal/send-daily-summary")
+async def trigger_daily_failure_summary(request: Request):
+    """Internal endpoint: Tier 2 daily failure summary (WS7).
+
+    Sends one short email to the operator listing the failure
+    counts by mode for the last 24 hours, and nothing else. Answers
+    200 when the summary was sent, or when it was already sent in
+    the last 24 hours (a no-op, not a failure), and 502 when the
+    app_logs read itself failed. Secured by X-Internal-Key header.
+    """
+    if not _is_internal_authorized(request):
+        return JSONResponse(status_code=status.HTTP_403_FORBIDDEN, content={"error": "Forbidden"})
+
+    from services.operator_alerts import send_daily_failure_summary
+    result = await send_daily_failure_summary()
+    if result.get("status") == "error":
+        return JSONResponse(status_code=status.HTTP_502_BAD_GATEWAY, content=result)
+    return JSONResponse(status_code=status.HTTP_200_OK, content=result)
 
 
 @router.post("/internal/run-all-workers")
