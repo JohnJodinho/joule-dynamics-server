@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import functools
 import itertools
 import json
+import math
 import time
 from typing import AsyncIterator
 
 from langfuse import get_client, observe, propagate_attributes
 
-from config import GROQ_THIRD_SYNTHESIS_MODEL
+from config import (
+    CHAT_ADMISSION_RETRY_AFTER_SECONDS,
+    CHAT_MAX_CONCURRENT_TURNS,
+    GROQ_THIRD_SYNTHESIS_MODEL,
+)
 from services.groq_client import (
     GROQ_FALLBACK_SYNTHESIS_MODEL,
     GROQ_ROUTE_MODEL,
@@ -29,6 +36,8 @@ from services.market_registry import market_registry
 from services.observability import (
     ensure_db_counter,
     get_db_counter,
+    get_request_id,
+    get_session_id,
     setup_logger,
 )
 from services.prompts import PULSE_GREETING, build_system_prompt
@@ -68,6 +77,154 @@ MAX_TOOL_ROUNDS = 3
 # The budget object carries this deadline so groq_call never starts a
 # retry that cannot finish inside the turn.
 _ROUTE_BUDGET_SECONDS = 30
+
+
+# Phase 2 WS6 (L1, L2, L4, L5): admission control, one turn at a time.
+# The free tier cannot run concurrent turns: the first-call burst of 5
+# turns (about 8,895 prompt tokens) already breaches the 8,000 TPM
+# limit, and measured throughput is about 1.3 turns per minute, about
+# 0.4 turns in flight on average. So a semaphore of 1 guards the two
+# chat entry points, and an excess turn is answered immediately with
+# 429 and a try-again message instead of burning quota for 30 seconds
+# and then 504. That is queueing, not concurrency: the client retries.
+#
+# How N is computed: N is the seconds left of the running turn's 30
+# second route budget, rounded up, clamped to 1..30. The running turn
+# is cut off by that budget, so a slot frees no later than N seconds
+# from now. N is therefore an honest upper bound on the wait, not a
+# prediction of when the running turn finishes (a typical turn takes
+# about 23.5 s, so the real wait is usually shorter). When no running
+# turn is tracked, which should not happen on a rejection, N falls
+# back to CHAT_ADMISSION_RETRY_AFTER_SECONDS (default 30).
+#
+# The semaphore is created lazily per event loop, because the test
+# suite runs each test under asyncio.run with a fresh loop. In
+# production there is one loop, so the semaphore is created once.
+
+
+class ChatTurnBusy(Exception):
+    """Raised when a chat turn arrives while the admission semaphore
+    is full. Carries the retry-after seconds for the 429 answer."""
+
+    def __init__(self, retry_after_seconds: int):
+        self.retry_after_seconds = retry_after_seconds
+        super().__init__(admission_message(retry_after_seconds))
+
+
+def admission_message(retry_after_seconds: int) -> str:
+    """The exact 429 message for a rejected turn, naming N seconds."""
+    return (
+        "At capacity. Please try again in "
+        f"{retry_after_seconds} seconds."
+    )
+
+
+_chat_turn_semaphore: asyncio.Semaphore | None = None
+_chat_turn_semaphore_loop: asyncio.AbstractEventLoop | None = None
+# Start times (time.monotonic) of the turns currently holding a slot.
+_chat_turn_started_at: list[float] = []
+
+
+def _get_chat_turn_semaphore() -> asyncio.Semaphore:
+    global _chat_turn_semaphore, _chat_turn_semaphore_loop
+    loop = asyncio.get_running_loop()
+    if (_chat_turn_semaphore is None
+            or _chat_turn_semaphore_loop is not loop):
+        _chat_turn_semaphore = asyncio.Semaphore(
+            CHAT_MAX_CONCURRENT_TURNS)
+        _chat_turn_semaphore_loop = loop
+        _chat_turn_started_at.clear()
+    return _chat_turn_semaphore
+
+
+def admission_retry_after_seconds() -> int:
+    """Seconds until a slot frees: the soonest remaining route budget
+    across the running turns, rounded up, clamped to 1..30. Falls back
+    to the configured default when no running turn is tracked."""
+    if not _chat_turn_started_at:
+        return CHAT_ADMISSION_RETRY_AFTER_SECONDS
+    now = time.monotonic()
+    soonest = min(
+        _ROUTE_BUDGET_SECONDS - (now - started)
+        for started in _chat_turn_started_at)
+    return max(1, min(_ROUTE_BUDGET_SECONDS, math.ceil(soonest)))
+
+
+def chat_turn_busy() -> tuple[bool, int]:
+    """Non-blocking admission probe for the routes: (is_full, N).
+    The routes answer 429 eagerly from this, before building a
+    response, so a rejected stream is an HTTP 429 and not a stalled
+    SSE stream. This probe writes no log row; the rejection is logged
+    exactly once by whichever path answers it (the route helper or
+    the gate below)."""
+    semaphore = _get_chat_turn_semaphore()
+    if semaphore.locked():
+        return True, admission_retry_after_seconds()
+    return False, CHAT_ADMISSION_RETRY_AFTER_SECONDS
+
+
+def log_admission_rejection(retry_after_seconds: int) -> None:
+    """One log row per rejected turn, message [agent_loop]
+    admission_rejected, with request id, session id, the retry-after
+    value, and the user-facing message, per the reporting contract
+    (findings section H). The final evaluation counts rejections
+    from app_logs on this message."""
+    logger.warning(
+        "[agent_loop] admission_rejected",
+        extra={"details": {
+            "failure_point": "admission_control",
+            "cause": "turn_busy",
+            "max_concurrent_turns": CHAT_MAX_CONCURRENT_TURNS,
+            "retry_after_seconds": retry_after_seconds,
+            "request_id": get_request_id(),
+            "session_id": get_session_id(),
+            "user_message_sent": admission_message(retry_after_seconds),
+        }},
+    )
+
+
+@contextlib.asynccontextmanager
+async def chat_turn_slot():
+    """Holds one admission slot for a turn. Raises ChatTurnBusy
+    immediately when no slot is free: never waits, never queues
+    inside the route. The slot is released in the finally, so a turn
+    that fails or times out cannot wedge the gate."""
+    semaphore = _get_chat_turn_semaphore()
+    if semaphore.locked():
+        retry_after = admission_retry_after_seconds()
+        log_admission_rejection(retry_after)
+        raise ChatTurnBusy(retry_after)
+    await semaphore.acquire()
+    started = time.monotonic()
+    _chat_turn_started_at.append(started)
+    try:
+        yield
+    finally:
+        _chat_turn_started_at.remove(started)
+        semaphore.release()
+
+
+def _admission_gated(func):
+    """Decorator for process_chat_message: the gate runs outside the
+    turn, so a rejected turn does no work and holds no slot."""
+    @functools.wraps(func)
+    async def wrapper(*args, **kwargs):
+        async with chat_turn_slot():
+            return await func(*args, **kwargs)
+    return wrapper
+
+
+def _admission_gated_stream(func):
+    """Decorator for stream_chat_message: the gate is held for the
+    life of the generator, from the first event to exhaustion, error,
+    or client disconnect, and released by the finally in
+    chat_turn_slot."""
+    @functools.wraps(func)
+    async def wrapper(*args, **kwargs):
+        async with chat_turn_slot():
+            async for event in func(*args, **kwargs):
+                yield event
+    return wrapper
 
 
 def _case2_notice(cap: int) -> str:
@@ -1061,6 +1218,7 @@ def _resolve_active_tools(classification: str, user_query: str, messages: list[d
     return _ToolList(static_tools)
 
 
+@_admission_gated
 @observe(name="process-chat")
 async def process_chat_message(
     user_query: str,
@@ -1173,6 +1331,7 @@ async def process_chat_message(
         }
 
 
+@_admission_gated_stream
 @observe(name="stream-chat")
 async def stream_chat_message(
     user_query: str,
