@@ -164,12 +164,22 @@ def test_markets_route_comes_from_rpc_with_country(fake_admin):
         {"market": "New Market", "active_properties": 3},
     ]
     res = run(re_routes.get_dashboard_markets())
-    assert fake_admin.rpc_calls == [("get_tracked_markets", {})]
+    # FE-37 fix round 1: one get_market_averages call per market, so a
+    # market with no priced latest row still carries a last seen rate.
+    # The fake returns the tracked-markets list for every RPC, which is
+    # not a dict, so the averages fall back to null here.
+    assert fake_admin.rpc_calls == [
+        ("get_tracked_markets", {}),
+        ("get_market_averages", {"market_param": "Lagos"}),
+        ("get_market_averages", {"market_param": "New Market"}),
+    ]
     assert res[0] == {
         "market": "Lagos", "country": "Nigeria", "active_properties": 20,
+        "last_seen_avg": None, "priced_properties": 0,
     }
     assert res[1] == {
         "market": "New Market", "country": "Other", "active_properties": 3,
+        "last_seen_avg": None, "priced_properties": 0,
     }
 
 
