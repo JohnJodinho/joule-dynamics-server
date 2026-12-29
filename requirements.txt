@@ -21,3 +21,6 @@ opentelemetry-sdk==1.46.2
 opentelemetry-instrumentation-fastapi==0.67b2
 opentelemetry-instrumentation-httpx==0.67b2
 opentelemetry-exporter-otlp-proto-http==1.46.2
+
+# Phase 2 WS1 1.3: the resend-confirmation endpoint takes a POST form.
+python-multipart==0.0.37
