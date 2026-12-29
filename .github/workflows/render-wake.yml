@@ -1,5 +1,12 @@
 name: Wake Render service
 
+# Phase 2 WS2 2.5 (finding FM9): probe the cheap GET /health with a
+# 120s budget instead of GET /api/v1/ready with a 30s budget. The
+# readiness endpoint runs three live dependency checks, so on a cold
+# service the boot plus the checks can exceed 30s and the wake reports
+# failure while the service is still starting. /health answers as soon
+# as the app serves, matching what the alert scheduler's own wake does.
+
 on:
   schedule:
     - cron: "0 * * * *"
@@ -9,11 +16,11 @@ jobs:
   wake:
     runs-on: ubuntu-latest
     steps:
-      - name: Request Render readiness endpoint
+      - name: Request Render health endpoint
         env:
           RENDER_API_ENDPOINT: ${{ secrets.RENDER_API_ENDPOINT }}
         run: |
           test -n "$RENDER_API_ENDPOINT"
           base_url="${RENDER_API_ENDPOINT%/}"
           base_url="${base_url%/health}"
-          curl --fail --silent --show-error --max-time 30 "${base_url}/api/v1/ready"
+          curl --fail --silent --show-error --max-time 120 "${base_url}/health"
