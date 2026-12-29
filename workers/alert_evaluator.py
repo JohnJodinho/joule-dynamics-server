@@ -298,6 +298,38 @@ _EVALUATORS = {
     "trend_reversal": _evaluate_trend_reversal,
 }
 
+# Criteria types that name a single property (WS1 1.5).
+_PROPERTY_SEARCH_TYPES = ("price_threshold", "availability_change", "anomaly")
+
+
+def _snapshot_has_match(result) -> bool:
+    """True when a get_property_snapshot result names a real property.
+
+    A no-match lookup returns {"status": "success", "data": []} (the RPC
+    returns NULL), or a dict with no property_name.
+    """
+    if not isinstance(result, dict) or result.get("status") == "error":
+        return False
+    if result.get("property_name"):
+        return True
+    data = result.get("data")
+    if isinstance(data, dict):
+        return bool(data.get("property_name"))
+    if isinstance(data, list):
+        return any(
+            isinstance(row, dict) and row.get("property_name") for row in data
+        )
+    return False
+
+
+async def _mark_needs_attention(client, sub_id: str) -> None:
+    try:
+        _update_subscription(client, sub_id, {"needs_attention": True})
+    except Exception as exc:
+        logger.error(
+            f"[evaluator] could not mark subscription {sub_id} needs_attention: {exc}"
+        )
+
 
 def _update_subscription(client, sub_id, fields: dict) -> None:
     client.table("alert_subscriptions").update(fields).eq("id", sub_id).execute()
@@ -322,6 +354,30 @@ async def _evaluate_subscription(sub: dict) -> bool:
         return False
 
     criteria = sub["criteria"] or {}
+    # WS1 1.5: a property search that matches nothing can never fire.
+    # Flag it for attention instead of silently returning no-fire on
+    # every run. A lookup error is not a no-match, so it falls through
+    # to the evaluator as before.
+    if criteria_type in _PROPERTY_SEARCH_TYPES and criteria.get("property_search"):
+        try:
+            snapshot = await execute_tool_rpc(
+                "get_property_snapshot",
+                {"p_property_search": criteria["property_search"]},
+            )
+        except Exception as exc:
+            logger.error(
+                f"[evaluator] snapshot lookup failed for sub {sub['id']}: {exc}"
+            )
+            snapshot = None
+        if snapshot is not None and not _snapshot_has_match(snapshot):
+            logger.warning(
+                f"[evaluator] sub {sub['id']} property search "
+                f"'{criteria['property_search']}' matched nothing; "
+                "marking needs_attention"
+            )
+            await _mark_needs_attention(_get_service_client(), sub["id"])
+            return False
+
     condition_met, alert_body, fired_value = await evaluator(criteria)
     if not condition_met:
         return False

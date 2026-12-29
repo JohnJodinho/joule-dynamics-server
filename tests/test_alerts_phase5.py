@@ -376,10 +376,14 @@ class TestAlertService:
             result = run(svc.confirm_subscription("token"))
         return result, client
 
-    def test_confirm_expired_row_deleted(self):
+    def test_confirm_expired_row_kept_for_resend(self):
+        # Phase 2 WS1 1.3: an expired row is kept, not deleted, so the
+        # expired page can offer a one-tap resend that refreshes it.
+        # The cleanup worker still removes stale pending rows.
         old = (datetime.now(timezone.utc) - timedelta(hours=49)).isoformat()
         result, client = self._confirm(old)
-        assert result["status"] == "expired" and client.deleted == 1
+        assert result["status"] == "expired" and client.deleted == 0
+        assert "expired" in result["message"]
 
     def test_confirm_fresh_row_activates(self):
         fresh = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()

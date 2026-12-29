@@ -1,10 +1,12 @@
 """Alert subscription management endpoints (confirmation, unsubscribe, worker trigger)."""
 
-from fastapi import APIRouter, Request, status
+import html
+
+from fastapi import APIRouter, Form, Request, status
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from config import INTERNAL_ALLOWED_IPS, INTERNAL_API_KEY
-from services.alert_service import confirm_subscription, unsubscribe
+from services.alert_service import confirm_subscription, resend_confirmation, unsubscribe
 from services.observability import setup_logger
 from services.rate_limiter import get_client_ip
 
@@ -15,21 +17,104 @@ router = APIRouter(
     tags=["Alert Subscriptions"],
 )
 
-_SUCCESS_HTML = """
-<html><body style="font-family: Arial, sans-serif; max-width: 600px; margin: 80px auto; text-align: center;">
-<h2 style="color: #1a1a2e;">{title}</h2>
+_PAGE_TEMPLATE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title} | Pulse AI</title>
+<style>
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    background: #f4f6fb;
+    color: #1a1a2e;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 24px 16px;
+  }}
+  .card {{
+    background: #ffffff;
+    border: 1px solid #e5e8f0;
+    border-radius: 16px;
+    box-shadow: 0 8px 30px rgba(26, 26, 46, 0.08);
+    max-width: 520px;
+    width: 100%;
+    padding: 40px 32px 32px;
+    text-align: center;
+  }}
+  .icon {{
+    width: 64px;
+    height: 64px;
+    border-radius: 50%;
+    margin: 0 auto 20px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 30px;
+    font-weight: 700;
+  }}
+  .icon.success {{ background: #e6f6ec; color: #1e7d46; }}
+  .icon.error {{ background: #fdecea; color: #c0392b; }}
+  .icon.expired {{ background: #fff4e0; color: #9a6a00; }}
+  h1 {{ font-size: 24px; margin: 0 0 12px; line-height: 1.3; }}
+  p {{ font-size: 16px; line-height: 1.6; color: #44465e; margin: 0 0 12px; }}
+  .button {{
+    display: inline-block;
+    background: #4361ee;
+    color: #ffffff;
+    border: none;
+    border-radius: 8px;
+    padding: 14px 28px;
+    font-size: 16px;
+    font-weight: 600;
+    cursor: pointer;
+    text-decoration: none;
+    margin-top: 16px;
+  }}
+  .button:hover {{ background: #3550d8; }}
+  .note {{ font-size: 14px; color: #777a90; margin-top: 20px; }}
+  .footer {{
+    margin-top: 28px;
+    font-size: 13px;
+    color: #999;
+    text-align: center;
+  }}
+  .footer strong {{ color: #1a1a2e; }}
+  @media (max-width: 480px) {{
+    .card {{ padding: 32px 20px 24px; }}
+    h1 {{ font-size: 21px; }}
+    p {{ font-size: 15px; }}
+  }}
+</style>
+</head>
+<body>
+<main class="card">
+<div class="icon {kind}">{icon}</div>
+<h1>{heading}</h1>
 <p>{message}</p>
-<p style="color: #999; font-size: 12px; margin-top: 40px;">Pulse AI — Real Estate Intelligence by Joule Dynamics</p>
-</body></html>
+{extra}
+</main>
+<p class="footer"><strong>Pulse AI</strong> &middot; Real Estate Intelligence by Joule Dynamics</p>
+</body>
+</html>
 """
 
-_ERROR_HTML = """
-<html><body style="font-family: Arial, sans-serif; max-width: 600px; margin: 80px auto; text-align: center;">
-<h2 style="color: #c0392b;">{title}</h2>
-<p>{message}</p>
-<p style="color: #999; font-size: 12px; margin-top: 40px;">Pulse AI — Real Estate Intelligence by Joule Dynamics</p>
-</body></html>
-"""
+
+def _page(kind: str, icon: str, title: str, heading: str, message: str, extra: str = "") -> str:
+    """Render a branded production page. No em dashes in any text."""
+    return _PAGE_TEMPLATE.format(
+        kind=html.escape(kind),
+        icon=html.escape(icon),
+        title=html.escape(title),
+        heading=html.escape(heading),
+        message=html.escape(message),
+        extra=extra,
+    )
 
 
 @router.get("/alerts/confirm", response_class=HTMLResponse)
@@ -37,7 +122,8 @@ async def confirm_alert(token: str):
     """Confirms a pending alert subscription via token link click."""
     if not token:
         return HTMLResponse(
-            _ERROR_HTML.format(title="Invalid Link", message="No confirmation token provided."),
+            _page("error", "!", "Invalid Link", "Invalid Link",
+                  "No confirmation token was provided. Please subscribe again in Pulse chat."),
             status_code=status.HTTP_400_BAD_REQUEST,
         )
 
@@ -45,12 +131,61 @@ async def confirm_alert(token: str):
 
     if result["status"] in ("active", "already_active"):
         return HTMLResponse(
-            _SUCCESS_HTML.format(title="✅ Subscription Confirmed!", message=result["message"]),
+            _page("success", "\u2713", "Subscription Confirmed", "Subscription Confirmed!",
+                  result["message"]),
+            status_code=status.HTTP_200_OK,
+        )
+
+    if result["status"] == "expired":
+        resend_form = (
+            '<form method="post" action="/api/v1/alerts/resend-confirmation">'
+            f'<input type="hidden" name="token" value="{html.escape(token)}">'
+            '<button class="button" type="submit">Send a fresh confirmation email</button>'
+            "</form>"
+            '<p class="note">The new link is valid for 48 hours.</p>'
+        )
+        return HTMLResponse(
+            _page("expired", "\u23f1", "Link Expired", "This Link Has Expired",
+                  result["message"], extra=resend_form),
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+
+    return HTMLResponse(
+        _page("error", "!", "Confirmation Failed", "Confirmation Failed",
+              result["message"]),
+        status_code=status.HTTP_400_BAD_REQUEST,
+    )
+
+
+@router.post("/alerts/resend-confirmation", response_class=HTMLResponse)
+async def resend_confirmation_link(token: str = Form(default=""), email: str = Form(default="")):
+    """One-tap resend: sends a fresh confirmation email for an expired link."""
+    if not token and not email:
+        return HTMLResponse(
+            _page("error", "!", "Invalid Link", "Invalid Link",
+                  "No confirmation token or email was provided. Please subscribe again in Pulse chat."),
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+
+    result = await resend_confirmation(token=token or None, email=email or None)
+
+    if result["status"] == "pending":
+        return HTMLResponse(
+            _page("success", "\u2713", "Confirmation Email Sent", "Check Your Inbox",
+                  result["message"]),
+            status_code=status.HTTP_200_OK,
+        )
+
+    if result["status"] == "already_active":
+        return HTMLResponse(
+            _page("success", "\u2713", "Already Active", "Already Active",
+                  result["message"]),
             status_code=status.HTTP_200_OK,
         )
 
     return HTMLResponse(
-        _ERROR_HTML.format(title="Confirmation Failed", message=result["message"]),
+        _page("error", "!", "Resend Failed", "Resend Failed",
+              result["message"]),
         status_code=status.HTTP_400_BAD_REQUEST,
     )
 
@@ -60,20 +195,30 @@ async def unsubscribe_alert(token: str):
     """Unsubscribes from an active alert subscription."""
     if not token:
         return HTMLResponse(
-            _ERROR_HTML.format(title="Invalid Link", message="No unsubscribe token provided."),
+            _page("error", "!", "Invalid Link", "Invalid Link",
+                  "No unsubscribe token was provided."),
             status_code=status.HTTP_400_BAD_REQUEST,
         )
 
     result = await unsubscribe(token)
 
-    if result["status"] in ("unsubscribed", "already_unsubscribed"):
+    if result["status"] == "unsubscribed":
         return HTMLResponse(
-            _SUCCESS_HTML.format(title="Unsubscribed", message=result["message"]),
+            _page("success", "\u2713", "Unsubscribed", "You Have Been Unsubscribed",
+                  result["message"]),
+            status_code=status.HTTP_200_OK,
+        )
+
+    if result["status"] == "already_unsubscribed":
+        return HTMLResponse(
+            _page("success", "\u2713", "Already Unsubscribed", "Already Unsubscribed",
+                  result["message"]),
             status_code=status.HTTP_200_OK,
         )
 
     return HTMLResponse(
-        _ERROR_HTML.format(title="Unsubscribe Failed", message=result["message"]),
+        _page("error", "!", "Unsubscribe Failed", "Unsubscribe Failed",
+              result["message"]),
         status_code=status.HTTP_400_BAD_REQUEST,
     )
 
@@ -163,4 +308,3 @@ async def trigger_all_workers(request: Request):
         "digests": digest_result,
         "cleaned_subscriptions": cleanup_count,
     }
-
