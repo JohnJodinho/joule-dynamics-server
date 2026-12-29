@@ -241,6 +241,24 @@ def verify_session_token(token) -> str | None:
     return raw_id.lower()
 
 
+def session_state(session_id: str) -> str:
+    """Returns "live", "expired" or "unknown" for a session id.
+
+    Phase 2 WS5 (G1, Q2): the routes tell an expired session apart
+    from an invalid one, so an expired chat is answered with the
+    expired wording and a fresh start, not a "not valid" message.
+    Raises on a database error, as is_session_live does.
+    """
+    try:
+        row = _fetch_row(session_id)
+    except Exception as exc:
+        logger.error(f"Session lookup failed: {exc}")
+        raise
+    if row is None:
+        return "unknown"
+    return "expired" if _is_expired(row, _now()) else "live"
+
+
 def is_session_live(session_id: str) -> bool:
     """True only when a row exists for `session_id` and it has not expired."""
     try:
@@ -266,26 +284,32 @@ def get_history(session_id: str) -> list[dict]:
     return list(row.get("messages") or [])
 
 
-def append_message(session_id: str, message: dict) -> None:
+def append_message(session_id: str, message: dict) -> bool:
     """Appends a message and trims to the 10 message cap.
 
     A missing row is inserted; an expired row is replaced with a fresh
     list holding only this message. Callers only reach here with a
     verified id, so no row is created for an unverified id.
+
+    Returns True when storing this message dropped older messages
+    past the cap (Phase 2 WS5, G1), so the caller can surface the
+    trim notice on the reply the first time it happens in a session.
     """
     now = _now()
     row = _fetch_row(session_id)
     if row is None:
         _insert_row(session_id, [message], now)
-        return
+        return False
     if _is_expired(row, now):
         _update_row(session_id, [message], now)
-        return
+        return False
     history = list(row.get("messages") or [])
     history.append(message)
-    if len(history) > MAX_HISTORY_MESSAGES:
+    trimmed = len(history) > MAX_HISTORY_MESSAGES
+    if trimmed:
         history = history[-MAX_HISTORY_MESSAGES:]
     _update_row(session_id, history, now)
+    return trimmed
 
 
 def get_context_window(session_id: str, limit: int = 6) -> list[dict]:

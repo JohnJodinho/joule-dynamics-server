@@ -24,6 +24,15 @@ GROQ_FALLBACK_SYNTHESIS_MODEL = os.environ.get(
     "GROQ_FALLBACK_SYNTHESIS_MODEL", "qwen/qwen3.8-27b"
 )
 
+# Phase 2 WS5 (FM6): the third distinct model in the synthesis chain.
+# The chain used to try qwen/qwen3.8-27b twice (fallback synthesis and
+# fallback route are the same model). The third attempt is now the route
+# model, openai/gpt-oss-20b, which has its own quota and is a verified
+# live model. Chain: 120b, then qwen/qwen3.8-27b, then gpt-oss-20b,
+# with no model tried twice. Overridable by env var.
+GROQ_THIRD_SYNTHESIS_MODEL = os.environ.get(
+    "GROQ_THIRD_SYNTHESIS_MODEL", GROQ_ROUTE_MODEL)
+
 
 def _parse_int_env(name: str, default: int) -> int:
     """Reads an int env var, falling back to the default when missing

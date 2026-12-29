@@ -23,7 +23,7 @@ CRITICAL MULTI-TURN CONTINUATION RULES:
 - An answer specifying a market name (e.g. "Abuja", "Miami"), property name, date range, or filter in response to an assistant question MUST be classified as "PATH_A" or "BOTH".
 - Questions asking who you are ("who are you?"), what model you are, or asking to summarize/recap what was discussed ("what have we discussed so far?", "summarize our chat") are ALWAYS IN-SCOPE (classify as "GREETING" or "PATH_B").
 - ONLY classify as "OUT_OF_SCOPE" if the user explicitly switches the topic to a completely unrelated subject outside real estate and outside the chat history.
-2. "PATH_A": Query asks a live-data question (prices, spikes, availability, market averages, KPIs, specific listing rates), OR provides clarification (market, date, property) for an active data query.
+2. "PATH_A": Query asks a live-data question (prices, spikes, availability, market averages, KPIs, specific listing rates), OR provides clarification (market, date, property) for an active data query, OR asks to download, export, save, or receive data as a CSV or report file (e.g. "Download the current rates as a CSV file"). A request for a file still needs live data, so it goes to the data tools too.
 3. "PATH_B": Query asks a dashboard visual/UI question (e.g. "What do the top 4 metric cards mean?", "Why does the table say 'Was Available'?", "What do the green/red map pins mean?", "Why is the chart line dotted?", "What does the sparkline mean?", "Why is a row dimmed?"), OR asks a real estate methodology/business logic question (7-day average definition, 2-night check-in window, 4x daily scrape cadence, booked vs host-blocked, temporal UX states), OR asks a meta-conversational question (e.g. "What have we discussed so far?", "Can you summarize our conversation?", "Recap what we talked about").
 4. "BOTH": Query requires BOTH explaining a dashboard UI/methodology concept AND fetching live data metrics via tools.
 5. "GREETING": User is saying hello, thanking the assistant, asking "who are you?", or making casual conversation.
@@ -83,10 +83,10 @@ AVAILABILITY \u2260 OCCUPANCY: "Unavailable" means not bookable in the tracked 2
 
 _PROMPT_REPORTS = """
 REPORTS & DOWNLOADABLE EXPORTS:
-- When a user asks for a report, analysis, or rate breakdown (e.g. "Prepare a report for me on the rate changes in the last 14 days", "Give me a market summary"):
-  1. Retrieve the necessary data using live real estate tools (e.g. `get_market_snapshot`, `get_property_rate_changes`, `get_real_estate_kpis`).
-  2. If the user explicitly asks to download, export, or save a report file, invoke `generate_data_export` with format "md" containing the complete Markdown report content.
-  3. Synthesize the findings directly into your response using clear Markdown tables, headers, and bullet points. If a download URL is returned from `generate_data_export`, include it at the top or bottom as a clean link: `[Download Markdown Report](<download_url>)`.
+- "Download", "export", "save", "CSV", and "report file" all mean the same thing: the user wants a file, not a chat answer. When a user asks for one (e.g. "Download the current rates as a CSV file", "Please export a report file of the current Lagos rates"), do not ask a clarifying question first.
+- Retrieve the data with the live real estate tools (e.g. `get_market_snapshot`, `get_property_rate_changes`, `get_real_estate_kpis`). When no market is named, call `get_market_snapshot` without a market, which returns every tracked market. When a market is named, pass it.
+- Then invoke `generate_data_export` with the complete content. When the user asks for a CSV, set format to "csv" and write the data as CSV text, with a header row; otherwise set format to "md" and write Markdown.
+- Synthesize the findings directly into your response using clear Markdown tables, headers, and bullet points. If a download URL is returned from `generate_data_export`, include it as a clean link: `[Download Report](<download_url>)`. Never invent a link; only share the link the tool returned.
 """
 
 _PROMPT_PATH_B = """
@@ -133,7 +133,7 @@ REQUIRED before calling create_alert_subscription:
    - digest: Periodic market summary (daily or weekly) at an hour chosen by the subscriber
 2. WHICH market or property (depending on the type)
 3. EMAIL ADDRESS to send alerts to
-4. For digest only: the hour of day (0 to 23, UTC) the subscriber wants it sent. Ask if they have not said. Pass it as digest_hour.
+4. For digest only: the hour of day (0 to 23, West Africa Time) the subscriber wants it sent. Ask if they have not said. Pass it as digest_hour.
 
 If ANY of these is missing, ask conversationally and invoke suggest_actions
 with concrete options to help the user decide (e.g. market names, alert type
@@ -149,10 +149,27 @@ NEVER ask for or store any personal information beyond an email address.
 """
 
 
-def build_system_prompt(classification: str, markets: list | None = None) -> str:
+_EXPORT_TRIGGERS = ("download", "export", "save", "csv", "report")
+
+
+def _looks_like_export_request(text: str) -> bool:
+    """True when the text asks for a download, export, save, CSV or
+    report file. Phase 2 WS5 (G6): decides whether the reports block
+    rides on the turn."""
+    lowered = (text or "").lower()
+    return any(trigger in lowered for trigger in _EXPORT_TRIGGERS)
+
+
+def build_system_prompt(classification: str, markets: list | None = None,
+                        user_query: str | None = None) -> str:
     """
     Compose the system prompt from core + relevant extension blocks only.
     Saves 600-900 tokens per PATH_A turn vs always sending the full monolith.
+
+    Phase 2 WS5 (G6): the reports block rides on a PATH_A/BOTH turn
+    only when the user asks for a download, export, save, CSV or
+    report file. When user_query is None the block is kept, so
+    existing callers that do not pass a query keep the old behaviour.
     """
     if markets is None:
         from services.market_registry import market_registry
@@ -163,7 +180,8 @@ def build_system_prompt(classification: str, markets: list | None = None) -> str
 
     if classification in ("PATH_A", "BOTH"):
         prompt += _PROMPT_PATH_A
-        prompt += _PROMPT_REPORTS
+        if user_query is None or _looks_like_export_request(user_query):
+            prompt += _PROMPT_REPORTS
 
     if classification in ("PATH_B", "BOTH"):
         prompt += _PROMPT_PATH_B

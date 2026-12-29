@@ -1,9 +1,11 @@
+import asyncio
 import json
 import os
 import re
 import time
 from datetime import date as dt_date
 from supabase import create_client, Client
+from supabase.lib.client_options import ClientOptions
 from services.embedding_service import aembed_texts, stored_embedding_dims
 from services.observability import log_db_call, setup_logger
 import config
@@ -11,17 +13,47 @@ from config import SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY
 
 logger = setup_logger(__name__)
 
+# Phase 2 WS5 (FM7): every Supabase call fails fast instead of eating
+# the 30 second chat budget. One timeout, set here and used by the
+# client below and by run_supabase_call: 5 seconds per call.
+SUPABASE_CALL_TIMEOUT_SECONDS = 5
+
+# Phase 2 WS5 (FM3): a methodology retrieval failure is a failure, not
+# an empty result. Callers answer it with the contract message instead
+# of an ungrounded answer.
+class MethodologyRetrievalError(Exception):
+    """Raised when methodology RAG cannot retrieve: the embedding call
+    or the match_re_methodology RPC failed. The caller must not answer
+    from no context as if retrieval had simply found nothing."""
+
+
+async def run_supabase_call(call):
+    """Runs one synchronous Supabase call in a thread, bounded by the
+    5 second call timeout. A hung database fails fast with
+    asyncio.TimeoutError, which the callers log and map to a 503, so a
+    slow database never turns a chat turn into a 504."""
+    return await asyncio.wait_for(
+        asyncio.to_thread(call),
+        timeout=SUPABASE_CALL_TIMEOUT_SECONDS,
+    )
+
+
+_SUPABASE_OPTIONS = ClientOptions(
+    postgrest_client_timeout=SUPABASE_CALL_TIMEOUT_SECONDS)
+
 # Backend data client. Uses the service role key, not the publishable key:
 # SEC-01 revokes the anon grants on the views and RPCs, so a client holding
 # the publishable key can no longer read them. The backend is trusted
 # server side code, so it reads through the service role key. The
 # publishable key is not used by any backend code after this change.
-supabase: Client = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
+supabase: Client = create_client(
+    SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, options=_SUPABASE_OPTIONS)
 
 # Service role client: bypasses RLS. Used only by backend dashboard routes
 # (SEC-01) so the browser never calls Supabase direct. Never expose this
 # client or its key to the frontend.
-supabase_admin: Client = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
+supabase_admin: Client = create_client(
+    SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, options=_SUPABASE_OPTIONS)
 
 _PYTHON_SIDE_TOOLS = {"generate_data_export", "geocode_address",
                       "suggest_actions", "generate_contact_buttons"}
@@ -97,19 +129,9 @@ def _norm_market_snapshot(args: dict) -> dict:
     market = _first_val(args, "p_market", "market")
     if not market:
         return {"status": "error", "message": "p_market is required for get_market_snapshot. Call get_tracked_markets to see available markets."}
-    start = _first_val(args, "p_start_date", "start_date")
-    end = _first_val(args, "p_end_date", "end_date")
-    if not start or not end:
-        return {"status": "error", "message": "get_market_snapshot requires both p_start_date and p_end_date."}
-    try:
-        d1 = dt_date.fromisoformat(start)
-        d2 = dt_date.fromisoformat(end)
-        if d2 < d1:
-            return {"status": "error", "message": "p_end_date must be after p_start_date."}
-        if (d2 - d1).days > 90:
-            return {"status": "error", "message": "Date range cannot exceed 90 days for get_market_snapshot."}
-    except ValueError:
-        return {"status": "error", "message": "Invalid date format. Use YYYY-MM-DD for p_start_date and p_end_date."}
+    start, end, error = _validate_snapshot_dates(args)
+    if error is not None:
+        return error
     return {
         "p_market": market,
         "p_start_date": start,
@@ -414,7 +436,11 @@ async def _call_supabase_rpc(func_name: str, clean_args: dict) -> dict:
     query_params = {k: v for k, v in clean_args.items() if v is not None}
     started = time.monotonic()
     try:
-        res = supabase.rpc(func_name, query_params).execute()
+        # Phase 2 WS5 (FM7): the call runs in a thread under the 5
+        # second bound, so a slow database fails fast instead of
+        # eating the chat budget.
+        res = await run_supabase_call(
+            lambda: supabase.rpc(func_name, query_params).execute())
     except Exception as e:
         latency_ms = (time.monotonic() - started) * 1000
         log_db_call(
@@ -460,6 +486,75 @@ async def _call_supabase_rpc(func_name: str, clean_args: dict) -> dict:
     return {"status": "success", "data": raw}
 
 
+def _validate_snapshot_dates(args: dict) -> tuple[str | None, str | None, dict | None]:
+    """Validates a snapshot date range, returning (start, end, error).
+
+    The error dict matches the normalizer shape, so callers return it
+    directly. Shared by the single-market normalizer and the
+    all-markets path below, so both enforce the same window rules.
+    """
+    start = _first_val(args, "p_start_date", "start_date")
+    end = _first_val(args, "p_end_date", "end_date")
+    if not start or not end:
+        return None, None, {"status": "error", "message": "get_market_snapshot requires both p_start_date and p_end_date."}
+    try:
+        d1 = dt_date.fromisoformat(start)
+        d2 = dt_date.fromisoformat(end)
+        if d2 < d1:
+            return None, None, {"status": "error", "message": "p_end_date must be after p_start_date."}
+        if (d2 - d1).days > 90:
+            return None, None, {"status": "error", "message": "Date range cannot exceed 90 days for get_market_snapshot."}
+    except ValueError:
+        return None, None, {"status": "error", "message": "Invalid date format. Use YYYY-MM-DD for p_start_date and p_end_date."}
+    return start, end, None
+
+
+async def _market_snapshot_all_markets(args: dict) -> dict:
+    """Runs get_market_snapshot once per tracked market and merges the
+    results, for an export or snapshot request that names no market
+    (Phase 2 WS5, G5, Q7: no market named defaults to all tracked
+    markets). The merged payload uses the items envelope, so the tool
+    compressor renders one row per market. A market whose call fails
+    is skipped and logged, so one bad market does not lose the rest.
+    """
+    start, end, error = _validate_snapshot_dates(args)
+    if error is not None:
+        return error
+    tracked = await _call_supabase_rpc("get_tracked_markets", {})
+    markets = []
+    if isinstance(tracked, dict) and tracked.get("status") == "success":
+        data = tracked.get("data")
+        if isinstance(data, list):
+            markets = [row.get("market") for row in data
+                       if isinstance(row, dict) and row.get("market")]
+    if not markets:
+        logger.warning("[supabase] all-markets snapshot: no tracked markets found")
+        return {
+            "status": "error",
+            "message": "No tracked markets were found, so there is no snapshot to return.",
+        }
+    items = []
+    for market in markets:
+        result = await _call_supabase_rpc("get_market_snapshot", {
+            "p_market": market,
+            "p_start_date": start,
+            "p_end_date": end,
+        })
+        if not isinstance(result, dict) or result.get("status") == "error":
+            logger.warning(
+                f"[supabase] all-markets snapshot: {market} failed, skipped")
+            continue
+        row = {k: v for k, v in result.items() if k != "status"}
+        row.setdefault("market", market)
+        items.append(row)
+    if not items:
+        return {
+            "status": "error",
+            "message": "The market snapshots could not be read. Please try again in a moment.",
+        }
+    return {"status": "success", "items": items}
+
+
 async def execute_tool_rpc(func_name: str, args: dict) -> dict:
     """Executes a read-only Supabase RPC matching the tool schema."""
     if func_name in _PYTHON_SIDE_TOOLS:
@@ -467,6 +562,12 @@ async def execute_tool_rpc(func_name: str, args: dict) -> dict:
             "status": "error",
             "message": f"Tool '{func_name}' is handled client-side and must not route to Supabase."
         }
+
+    # Phase 2 WS5 (G5, Q7): a snapshot request with no market covers
+    # every tracked market instead of failing on a missing p_market.
+    if func_name == "get_market_snapshot" and not _first_val(
+            args, "p_market", "market"):
+        return await _market_snapshot_all_markets(args)
 
     normalizer = _TOOL_NORMALIZERS.get(func_name)
     if not normalizer:
@@ -490,6 +591,12 @@ async def search_methodology_rag(query: str, top_k: int = 3) -> list:
     0.5, matching the match_re_methodology SQL default. Rows whose stored
     vector is not 768-dim are skipped and logged (RAG-03 query-time size
     check), so one stale row cannot poison the answer.
+
+    Phase 2 WS5 (FM3): a retrieval failure raises
+    MethodologyRetrievalError instead of returning a silent []. An
+    empty list now means the search ran and found nothing, so the
+    caller can tell a failed search apart from an empty one and answer
+    honestly.
     """
     # BE-05: embed off the event loop, so a slow embedding call
     # cannot stall other chat turns sharing this worker.
@@ -501,7 +608,8 @@ async def search_methodology_rag(query: str, top_k: int = 3) -> list:
         ))[0].tolist()
     except Exception as e:
         logger.error(f"Methodology RAG retrieval failed: {e}")
-        return []
+        raise MethodologyRetrievalError(
+            f"Methodology RAG embedding failed: {e}") from e
     rpc_args = {
         "query_embedding": vector,
         "match_threshold": config.METHODOLOGY_RAG_THRESHOLD,
@@ -509,7 +617,8 @@ async def search_methodology_rag(query: str, top_k: int = 3) -> list:
     }
     started = time.monotonic()
     try:
-        res = supabase.rpc("match_re_methodology", rpc_args).execute()
+        res = await run_supabase_call(
+            lambda: supabase.rpc("match_re_methodology", rpc_args).execute())
         rows = res.data or []
     except Exception as e:
         log_db_call(
@@ -524,7 +633,8 @@ async def search_methodology_rag(query: str, top_k: int = 3) -> list:
             args_keys=rpc_args.keys(),
         )
         logger.error(f"Methodology RAG retrieval failed: {e}")
-        return []
+        raise MethodologyRetrievalError(
+            f"Methodology RAG lookup failed: {e}") from e
     log_db_call(
         logger,
         db_call="match_re_methodology",
@@ -549,10 +659,11 @@ async def search_methodology_rag(query: str, top_k: int = 3) -> list:
         return results
     started = time.monotonic()
     try:
-        check = supabase.table("re_knowledge_base").select(
-            "section_title, embedding").in_(
-                "section_title",
-                [row["section_title"] for row in results]).execute()
+        check = await run_supabase_call(
+            lambda: supabase.table("re_knowledge_base").select(
+                "section_title, embedding").in_(
+                    "section_title",
+                    [row["section_title"] for row in results]).execute())
         stored_dims = {
             row["section_title"]: stored_embedding_dims(row.get("embedding"))
             for row in (check.data or [])

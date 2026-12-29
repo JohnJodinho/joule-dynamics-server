@@ -9,6 +9,7 @@ Endpoints:
 import asyncio
 import json
 import logging
+import time
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, AsyncIterator, Dict, List, Optional
 
@@ -17,13 +18,14 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from services.groq_service import process_chat_message, stream_chat_message
-from services.groq_client import is_structural_error
+from services.groq_client import DailyLimitExceeded, is_structural_error
 from services.prompts import PULSE_GREETING
 from services.rate_limiter import get_client_ip, limiter
 from services.session import (
     get_history,
     is_session_live,
     issue_session_id,
+    session_state,
     verify_session_token,
 )
 from services.supabase_service import supabase_admin
@@ -133,25 +135,42 @@ def _token_from_request(request: Request, supplied: Optional[str]) -> Optional[s
     return request.cookies.get("session_id")
 
 
+_SESSION_EXPIRED_MESSAGE = (
+    "This chat has expired. Please start a new chat."
+)
+
+
+def _resolve_session_status(request: Request, supplied: Optional[str]) -> tuple:
+    """Verifies the supplied token and returns (raw_id, status).
+
+    status is "ok", "invalid" or "expired". Phase 2 WS5 (G1, Q2):
+    an expired session is told apart from an invalid one, so an
+    expired chat is answered with the expired wording and a fresh
+    start. A database error propagates, and the caller answers 503.
+    """
+    token = _token_from_request(request, supplied)
+    if not token:
+        return None, "invalid"
+    raw_id = verify_session_token(token)
+    if raw_id is None:
+        return None, "invalid"
+    state = session_state(raw_id)
+    if state == "expired":
+        return raw_id, "expired"
+    if state != "live":
+        return None, "invalid"
+    return raw_id, "ok"
+
+
 def _resolve_session_id(request: Request, supplied: Optional[str]) -> Optional[str]:
     """Verifies the supplied token and returns the raw id, or None.
 
     None covers every rejection: missing, malformed, forged, unknown or
     expired. Callers answer all of them with a 400 INVALID_SESSION.
+    Kept for compatibility; new code uses _resolve_session_status.
     """
-    token = _token_from_request(request, supplied)
-    if not token:
-        return None
-    raw_id = verify_session_token(token)
-    if raw_id is None:
-        return None
-    try:
-        if not is_session_live(raw_id):
-            return None
-    except Exception as exc:
-        logger.error(f"Session lookup failed: {exc}")
-        raise
-    return raw_id
+    raw_id, status = _resolve_session_status(request, supplied)
+    return raw_id if status == "ok" else None
 
 
 def _rate_limit_error_response(rate_exc: Exception) -> JSONResponse:
@@ -182,7 +201,9 @@ async def create_session(request: Request, response: Response):
     """
     client_ip = get_client_ip(request)
     try:
-        limiter.check_rate_limit(f"issue:{client_ip}")
+        # Phase 2 WS5 (G1): kind "issue" names the issuance limit
+        # when it trips, instead of the chat wording.
+        limiter.check_rate_limit(f"issue:{client_ip}", kind="issue")
     except Exception as rate_exc:
         return _rate_limit_error_response(rate_exc)
     try:
@@ -244,9 +265,18 @@ async def get_session_history(
             http_status=status.HTTP_400_BAD_REQUEST,
         )
     if not is_session_live(raw_id):
+        # Phase 2 WS5 (G1, Q2): an expired session keeps the 404, but
+        # with the expired wording; an unknown id says unknown.
+        if session_state(raw_id) == "expired":
+            return _error(
+                code="SESSION_NOT_FOUND",
+                message=_SESSION_EXPIRED_MESSAGE,
+                retryable=False,
+                http_status=status.HTTP_404_NOT_FOUND,
+            )
         return _error(
             code="SESSION_NOT_FOUND",
-            message="The session is unknown or has expired. Please start a new chat.",
+            message="The session is unknown. Please start a new chat.",
             retryable=False,
             http_status=status.HTTP_404_NOT_FOUND,
         )
@@ -274,13 +304,20 @@ async def handle_real_estate_chat(payload: ChatRequest, request: Request):
     # process_chat_message.
     reset_db_counter()
     try:
-        raw_id = _resolve_session_id(request, payload.session_id)
+        raw_id, session_status = _resolve_session_status(request, payload.session_id)
     except Exception:
         return _error(
             code="UPSTREAM_UNAVAILABLE",
             message="The session store is temporarily unavailable. Please try again in a moment.",
             retryable=True,
             http_status=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+    if session_status == "expired":
+        return _error(
+            code="SESSION_EXPIRED",
+            message=_SESSION_EXPIRED_MESSAGE,
+            retryable=False,
+            http_status=status.HTTP_400_BAD_REQUEST,
         )
     if raw_id is None:
         return _error(
@@ -346,11 +383,16 @@ async def handle_real_estate_chat_stream(payload: ChatRequest, request: Request)
     # summary row is logged at the end of stream_chat_message.
     reset_db_counter()
     try:
-        raw_id = _resolve_session_id(request, payload.session_id)
+        raw_id, session_status = _resolve_session_status(request, payload.session_id)
     except Exception:
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content={"error": {"code": "UPSTREAM_UNAVAILABLE", "message": "The session store is temporarily unavailable. Please try again in a moment.", "retryable": True}},
+        )
+    if session_status == "expired":
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"error": {"code": "SESSION_EXPIRED", "message": _SESSION_EXPIRED_MESSAGE, "retryable": False}},
         )
     if raw_id is None:
         return JSONResponse(
@@ -370,20 +412,56 @@ async def handle_real_estate_chat_stream(payload: ChatRequest, request: Request)
         )
 
     async def event_generator() -> AsyncIterator[str]:
+        # Phase 2 WS5 (FM5, Q8): the stream runs under the same 30
+        # second budget as the non-streaming route. When the budget
+        # fires, the stream ends with an SSE error event, never a
+        # silent stall.
+        deadline = time.monotonic() + _CHAT_TIMEOUT_SECONDS
+        stream = stream_chat_message(
+            user_query=payload.message,
+            session_id=raw_id,
+            session_context=_merge_chat_context(payload),
+        )
         try:
-            async for event in stream_chat_message(
-                user_query=payload.message,
-                session_id=raw_id,
-                session_context=_merge_chat_context(payload),
-            ):
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    logger.warning(f"SSE stream timed out [{raw_id}] after {_CHAT_TIMEOUT_SECONDS}s")
+                    err_payload = json.dumps({
+                        "type": "error",
+                        "code": "STREAM_TIMEOUT",
+                        "message": "The AI service took too long to respond. Please try again in a moment.",
+                    })
+                    yield f"event: error\ndata: {err_payload}\n\n"
+                    return
+                try:
+                    event = await asyncio.wait_for(stream.__anext__(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    logger.warning(f"SSE stream timed out [{raw_id}] after {_CHAT_TIMEOUT_SECONDS}s")
+                    err_payload = json.dumps({
+                        "type": "error",
+                        "code": "STREAM_TIMEOUT",
+                        "message": "The AI service took too long to respond. Please try again in a moment.",
+                    })
+                    yield f"event: error\ndata: {err_payload}\n\n"
+                    return
                 event_type = event.get("type", "token")
                 data = json.dumps(event)
-
-                if event_type in ("status", "tool_call", "token", "done"):
-                    yield f"event: {event_type}\ndata: {data}\n\n"
-                else:
-                    yield f"event: {event_type}\ndata: {data}\n\n"
-
+                yield f"event: {event_type}\ndata: {data}\n\n"
+        except StopAsyncIteration:
+            return
+        except asyncio.CancelledError:
+            raise
+        except DailyLimitExceeded as exc:
+            # Phase 2 WS5 (FM4): a daily-limit 429 ends the stream
+            # with a named error event, not the generic stream error.
+            logger.warning(f"SSE stream daily limit [{raw_id}]: {exc}")
+            err_payload = json.dumps({
+                "type": "error",
+                "code": "DAILY_LIMIT_EXCEEDED",
+                "message": "The daily AI allowance is used up. Chat will be back tomorrow.",
+            })
+            yield f"event: error\ndata: {err_payload}\n\n"
         except Exception as exc:
             logger.error(f"SSE stream error [{raw_id}]: {exc}", exc_info=True)
             err_payload = json.dumps({
@@ -900,6 +978,18 @@ async def get_dashboard_runs(
 
 def _handle_exception(exc: Exception, session_id: str) -> JSONResponse:
     """Classifies runtime exceptions and maps to structured error responses."""
+    # Phase 2 WS5 (FM4): a daily-limit 429 is its own answer: 429
+    # with the daily message and retryable false, not the 504
+    # UPSTREAM_TIMEOUT with retryable true.
+    if isinstance(exc, DailyLimitExceeded):
+        logger.warning(f"Daily Groq limit [{session_id}]: {exc}")
+        return _error(
+            code="DAILY_LIMIT_EXCEEDED",
+            message="The daily AI allowance is used up. Chat will be back tomorrow.",
+            retryable=False,
+            http_status=status.HTTP_429_TOO_MANY_REQUESTS,
+        )
+
     if isinstance(exc, asyncio.TimeoutError):
         logger.warning(f"Upstream timeout [{session_id}]: {exc}")
         return _error(

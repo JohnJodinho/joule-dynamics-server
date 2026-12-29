@@ -120,7 +120,12 @@ async def _find_duplicate_subscription(email: str, criteria_type: str, criteria:
 
 
 def _parse_digest_hour(value) -> int | None:
-    """Parse a subscriber chosen digest hour (0 to 23, UTC). None if invalid."""
+    """Parse a subscriber chosen digest hour and return the UTC hour.
+
+    Phase 2 WS5 (G3, Q4): the hour is asked in West Africa Time
+    (WAT, UTC+1) and stored in UTC, so a subscriber asking for 8am
+    gets a stored hour of 7. None if invalid.
+    """
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, str):
@@ -131,7 +136,32 @@ def _parse_digest_hour(value) -> int | None:
         hour = int(value)
     except (TypeError, ValueError):
         return None
-    return hour if 0 <= hour <= 23 else None
+    if not 0 <= hour <= 23:
+        return None
+    return (hour - 1) % 24
+
+
+def _insert_subscription_row(row: dict) -> None:
+    """Insert a subscription row, tolerating a missing subscriber_timezone
+    column. Phase 2 WS5 (G3): the column lands with the pending
+    migration; until then the insert retries without the key, so a
+    subscription is never lost for a column that does not exist yet.
+    Any other error is re-raised.
+    """
+    try:
+        _service_client.table("alert_subscriptions").insert(row).execute()
+    except Exception as exc:
+        text = str(exc)
+        if "subscriber_timezone" in text and (
+            "column" in text.lower() or "PGRST204" in text
+        ):
+            logger.warning(
+                "[alert_service] subscriber_timezone column missing; "
+                "inserting subscription without it")
+            fallback = {k: v for k, v in row.items() if k != "subscriber_timezone"}
+            _service_client.table("alert_subscriptions").insert(fallback).execute()
+            return
+        raise
 
 
 async def create_pending_subscription(
@@ -181,8 +211,8 @@ async def create_pending_subscription(
                 "status": "error",
                 "status_code": 400,
                 "message": (
-                    "Please choose the hour of day (0 to 23, UTC) at which "
-                    "the digest should be sent."
+                    "Please choose the hour of day (0 to 23, West Africa "
+                    "Time) at which the digest should be sent."
                 ),
             }
 
@@ -247,9 +277,14 @@ async def create_pending_subscription(
     }
     if parsed_digest_hour is not None:
         row["digest_hour"] = parsed_digest_hour
+        # Phase 2 WS5 (G3): the subscriber timezone rides on the row,
+        # defaulting to Africa/Lagos. The column lands with the
+        # pending migration; until then the insert falls back to
+        # dropping the key, so subscriptions keep working.
+        row["subscriber_timezone"] = "Africa/Lagos"
 
     try:
-        _service_client.table("alert_subscriptions").insert(row).execute()
+        _insert_subscription_row(row)
     except Exception as exc:
         logger.error(f"[alert_service] insert failed: {exc}")
         return {"status": "error", "message": "Failed to create subscription. Please try again."}

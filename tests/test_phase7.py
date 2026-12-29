@@ -229,8 +229,10 @@ class TestRag02:
             ss, "aembed_texts",
             AsyncMock(side_effect=RuntimeError("embedding down")))
         with caplog.at_level("ERROR"):
-            found = run(ss.search_methodology_rag("anything"))
-        assert found == []
+            # Phase 2 WS5 (FM3): a retrieval failure is a signal, not
+            # an empty result, so the caller can answer honestly.
+            with pytest.raises(ss.MethodologyRetrievalError):
+                run(ss.search_methodology_rag("anything"))
         assert "Methodology RAG retrieval failed" in caplog.text
 
 
@@ -543,7 +545,7 @@ class TestSec05:
             al, "append_message",
             lambda session_id, msg: stored.append(msg))
         monkeypatch.setattr(al, "get_context_window", lambda *a, **k: [])
-        messages, sources = run(al._build_chat_messages(
+        messages, sources, _retrieval_failed, _trimmed = run(al._build_chat_messages(
             injection, "sess-1", {}, "PATH_B"))
         assert sources == ["Top KPI Metric Cards"]
         # The injection is stored once, only inside the user_query
@@ -584,7 +586,7 @@ class TestSec05:
         monkeypatch.setattr(
             al, "_build_chat_messages",
             AsyncMock(return_value=([{"role": "system", "content": "x"}],
-                                    ["Top KPI Metric Cards"])))
+                                    ["Top KPI Metric Cards"], False, False)))
         monkeypatch.setattr(
             al, "_resolve_active_tools", lambda *a: [])
         monkeypatch.setattr(

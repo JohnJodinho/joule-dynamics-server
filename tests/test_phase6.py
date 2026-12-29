@@ -132,8 +132,10 @@ class TestTimeouts:
 
         app = FastAPI()
         app.include_router(re_module.router)
-        with patch.object(re_module, "_resolve_session_id",
-                          return_value="raw-session-id"), \
+        # Phase 2 WS5 (G1): the route resolves the session status,
+        # not just the raw id.
+        with patch.object(re_module, "_resolve_session_status",
+                          return_value=("raw-session-id", "ok")), \
              patch.object(re_module, "_check_rate_limit", return_value=None), \
              patch.object(re_module, "process_chat_message", new=_slow):
             resp = TestClient(app).post(

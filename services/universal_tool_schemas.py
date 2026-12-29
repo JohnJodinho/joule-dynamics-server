@@ -33,6 +33,11 @@ GENERATE_DATA_EXPORT_TOOL = {
                 "content": {
                     "type": "string",
                     "description": "The complete markdown or CSV text content to export into a downloadable file."
+                },
+                "format": {
+                    "type": "string",
+                    "enum": ["md", "csv"],
+                    "description": "The file format. Use \"csv\" when the user asked for a CSV file, with CSV text in content; otherwise \"md\"."
                 }
             },
             "required": ["content"]

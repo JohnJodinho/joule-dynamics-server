@@ -17,7 +17,7 @@ from config import MAPBOX_ACCESS_TOKEN
 logger = setup_logger(__name__)
 
 _MAX_ROWS = 30
-_MAX_RESULT_CHARS = 2000
+_MAX_RESULT_CHARS = 1200
 
 _LIST_KEYS = ("items", "results", "compared", "rate_history", "ranked_properties", "newly_added", "untracked_or_removed", "examples")
 
@@ -142,7 +142,7 @@ def _cap_result_string(result_str: str) -> str:
     total = 0
     for line in lines:
         if total + len(line) > _MAX_RESULT_CHARS:
-            capped.append("[Result capped at 2000 chars. Advise user to narrow filters.]")
+            capped.append(f"[Result capped at {_MAX_RESULT_CHARS} chars. Advise user to narrow filters.]")
             break
         capped.append(line)
         total += len(line)

@@ -24,6 +24,7 @@ __all__ = [
     "GENERATE_CONTACT_BUTTONS_TOOL",
     "TOOL_REGISTRY",
     "discover_tools",
+    "last_discovery_degraded",
     "select_tools",
     "invalidate_tool_embeddings",
 ]
@@ -153,6 +154,18 @@ TOOL_REGISTRY: List[Dict[str, Any]] = [
 
 _TOOL_EMBEDDINGS: Optional[np.ndarray] = None
 
+# Phase 2 WS5 (FM3): whether the last discover_tools call fell back
+# to the hardcoded tools. The agent loop reads it after resolving
+# tools and surfaces a degraded notice on the reply, so a turn that
+# ran with a reduced tool set says so instead of looking normal.
+_LAST_DISCOVERY_DEGRADED = False
+
+
+def last_discovery_degraded() -> bool:
+    """True when the most recent discover_tools call fell back to the
+    three hardcoded tools because discovery failed."""
+    return _LAST_DISCOVERY_DEGRADED
+
 
 def _get_tool_embeddings() -> np.ndarray:
     """Compute and cache normalized vector embeddings for all retrieval descriptions."""
@@ -239,6 +252,8 @@ def discover_tools(
     include_export: bool = True,
 ) -> List[Dict[str, Any]]:
     """Hierarchical dynamic tool discovery ranking top-K tools for user query."""
+    global _LAST_DISCOVERY_DEGRADED
+    _LAST_DISCOVERY_DEGRADED = False
     try:
         tool_vectors = _get_tool_embeddings()
         candidate_indices = _filter_candidate_indices(categories)
@@ -249,6 +264,7 @@ def discover_tools(
         # Phase 2 workstream 3.2: discovery used to fail silently into
         # the hardcoded tool set. The failure is logged with the cause
         # so a degraded turn is visible in app_logs.
+        _LAST_DISCOVERY_DEGRADED = True
         fallback_names = (
             "get_market_averages",
             "get_market_snapshot",
