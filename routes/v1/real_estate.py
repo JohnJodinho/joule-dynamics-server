@@ -17,7 +17,14 @@ from fastapi import APIRouter, Query, Request, Response, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from services.groq_service import process_chat_message, stream_chat_message
+from services.groq_service import (
+    ChatTurnBusy,
+    admission_message,
+    chat_turn_busy,
+    log_admission_rejection,
+    process_chat_message,
+    stream_chat_message,
+)
 from services.groq_client import DailyLimitExceeded, is_structural_error
 from services.prompts import PULSE_GREETING
 from services.rate_limiter import get_client_ip, limiter
@@ -183,6 +190,25 @@ def _rate_limit_error_response(rate_exc: Exception) -> JSONResponse:
     )
 
 
+def _admission_rejection_response(retry_after_seconds: int) -> JSONResponse:
+    """Phase 2 WS6: the 429 answer for a turn that arrives while
+    another turn holds the admission slot. Answered immediately, with
+    a Retry-After header carrying the same N seconds as the message.
+    Logs exactly one [agent_loop] admission_rejected row; the gate in
+    agent_loop logs its own row only when it raises, so a turn
+    answered here is never logged twice."""
+    log_admission_rejection(retry_after_seconds)
+    return JSONResponse(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        headers={"Retry-After": str(retry_after_seconds)},
+        content={"error": {
+            "code": "TURN_BUSY",
+            "message": admission_message(retry_after_seconds),
+            "retryable": True,
+        }},
+    )
+
+
 @router.post(
     "/session",
     summary="Issue a server signed session id",
@@ -333,6 +359,14 @@ async def handle_real_estate_chat(payload: ChatRequest, request: Request):
     except Exception as rate_exc:
         return _rate_limit_error_response(rate_exc)
 
+    # Phase 2 WS6: admission control, one turn at a time. Answered
+    # immediately with 429 when another turn holds the slot; the
+    # client retries. Checked here, before the turn starts, so the
+    # rejection is instant and never waits on the 30 second budget.
+    busy, retry_after = chat_turn_busy()
+    if busy:
+        return _admission_rejection_response(retry_after)
+
     try:
         result = await asyncio.wait_for(
             process_chat_message(
@@ -411,6 +445,16 @@ async def handle_real_estate_chat_stream(payload: ChatRequest, request: Request)
             media_type="text/event-stream",
         )
 
+    # Phase 2 WS6: admission control, as in the non-streaming
+    # handler. Checked eagerly here, before the StreamingResponse is
+    # built, so a rejected stream is an HTTP 429 with Retry-After,
+    # not a stalled SSE stream. The gate in stream_chat_message is
+    # the second line of defence for the race between this check and
+    # the first event; it answers with an SSE error event instead.
+    busy, retry_after = chat_turn_busy()
+    if busy:
+        return _admission_rejection_response(retry_after)
+
     async def event_generator() -> AsyncIterator[str]:
         # Phase 2 WS5 (FM5, Q8): the stream runs under the same 30
         # second budget as the non-streaming route. When the budget
@@ -452,6 +496,19 @@ async def handle_real_estate_chat_stream(payload: ChatRequest, request: Request)
             return
         except asyncio.CancelledError:
             raise
+        except ChatTurnBusy as exc:
+            # Phase 2 WS6: the race fallback. The route's eager check
+            # passed, but another turn took the slot before this
+            # stream's first event. The gate already logged the one
+            # rejection row, so this only answers with the same
+            # try-again message as an SSE error event.
+            err_payload = json.dumps({
+                "type": "error",
+                "code": "TURN_BUSY",
+                "message": admission_message(exc.retry_after_seconds),
+                "retry_after_seconds": exc.retry_after_seconds,
+            })
+            yield f"event: error\ndata: {err_payload}\n\n"
         except DailyLimitExceeded as exc:
             # Phase 2 WS5 (FM4): a daily-limit 429 ends the stream
             # with a named error event, not the generic stream error.
@@ -978,6 +1035,21 @@ async def get_dashboard_runs(
 
 def _handle_exception(exc: Exception, session_id: str) -> JSONResponse:
     """Classifies runtime exceptions and maps to structured error responses."""
+    # Phase 2 WS6: the race fallback for the non-streaming route.
+    # The eager check passed, but another turn took the slot before
+    # process_chat_message started. The gate already logged the one
+    # rejection row, so this only answers 429 with Retry-After.
+    if isinstance(exc, ChatTurnBusy):
+        return JSONResponse(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+            content={"error": {
+                "code": "TURN_BUSY",
+                "message": admission_message(exc.retry_after_seconds),
+                "retryable": True,
+            }},
+        )
+
     # Phase 2 WS5 (FM4): a daily-limit 429 is its own answer: 429
     # with the daily message and retryable false, not the 504
     # UPSTREAM_TIMEOUT with retryable true.

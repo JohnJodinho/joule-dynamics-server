@@ -175,8 +175,8 @@ Pulse AI features an autonomous alert monitoring and notification engine that mo
 
 Cloud container environments may block outbound TCP traffic on traditional SMTP ports (`587` and `465`). To improve email deliverability:
 
-1. **Primary Transport — Resend REST API:** Operates strictly over **HTTPS port 443**, bypassing all firewall restrictions.
-2. **Fallback Transport — SMTP:** Standard TLS/SSL dispatch for environments with open SMTP ports.
+1. **Primary Transport, Resend REST API:** Operates strictly over **HTTPS port 443**, bypassing all firewall restrictions.
+2. **Fallback Transport, SMTP:** Standard TLS/SSL dispatch for environments with open SMTP ports.
 
 ---
 
@@ -409,6 +409,8 @@ Set applicable values in the Render service's **Environment** page. Keep secret 
 | `GROQ_FALLBACK_ROUTE_MODEL`                   | Optional                               | Override fallback routing model.                                                                                                                          |
 | `GROQ_SYNTHESIS_MODEL`                        | Optional                               | Override synthesis model.                                                                                                                                 |
 | `GROQ_FALLBACK_SYNTHESIS_MODEL`               | Optional                               | Override fallback synthesis model.                                                                                                                        |
+| `CHAT_MAX_CONCURRENT_TURNS`                   | Optional                               | Admission control (Phase 2 WS6): how many chat turns run at once; defaults to `1`. Turns run one at a time; excess turns answer 429 with a try-again message instead of burning quota. Raise only with a paid Groq tier. |
+| `CHAT_ADMISSION_RETRY_AFTER_SECONDS`          | Optional                               | Fallback N seconds for the admission 429 try-again message when no running turn is tracked; defaults to `30`. Normally N comes from the running turn's remaining 30 second route budget. |
 | `MARKET_CACHE_TTL_SECONDS`                    | Optional                               | Market registry refresh interval in seconds; defaults to `300`.                                                                                           |
 | `GEOCODE_COUNTRY_FILTER`                      | Optional                               | ISO country code filter for Mapbox geocoding.                                                                                                             |
 | `ALERT_COOLDOWN_HOURS`                        | Optional                               | Alert cooldown in hours; defaults to `24`.                                                                                                                |

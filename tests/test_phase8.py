@@ -154,8 +154,17 @@ def test_aembed_texts_does_not_block_loop(monkeypatch):
 # --- BE-05: tool discovery runs off the loop ------------------------------
 
 
-def test_two_chat_turns_finish_together_when_discovery_is_slow(monkeypatch):
+def test_second_chat_turn_rejected_while_first_runs_slow_discovery(monkeypatch):
+    # Phase 2 WS6 (John's decision, 29 Dec 2026): this test used to
+    # assert both turns finish together. Admission control replaces
+    # that: turns run one at a time, and the second concurrent turn
+    # is rejected immediately with ChatTurnBusy (429 at the route).
+    # What this test still proves, its original point, is that the
+    # slow discovery call runs in a thread and does not stall the
+    # event loop: the ticker still completes all 6 ticks while the
+    # first turn is inside the slow call.
     import services.agent_loop as al
+    from services.agent_loop import ChatTurnBusy
 
     monkeypatch.setattr(al, "get_context_window", lambda *a, **k: [])
     monkeypatch.setattr(
@@ -184,13 +193,17 @@ def test_two_chat_turns_finish_together_when_discovery_is_slow(monkeypatch):
             al.process_chat_message("what are rates in Lagos?", "s1", {}),
             al.process_chat_message("what are rates in Abuja?", "s2", {}),
             ticker(),
+            return_exceptions=True,
         )
         return first, second, ticks
 
     first, second, ticks = run(main())
     assert first["reply"] == "Grounded answer."
-    assert second["reply"] == "Grounded answer."
-    # Both turns overlapped instead of queueing behind the slow call.
+    # The second turn was rejected immediately instead of queueing
+    # behind the slow call.
+    assert isinstance(second, ChatTurnBusy)
+    assert second.retry_after_seconds >= 1
+    # The loop stayed responsive during the slow discovery call.
     assert len(ticks) == 6
 
 

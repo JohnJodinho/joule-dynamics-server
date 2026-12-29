@@ -54,6 +54,21 @@ GROQ_MAX_FALLBACK_CALLS_PER_TURN = _parse_int_env(
     "GROQ_MAX_FALLBACK_CALLS_PER_TURN", 3)
 GROQ_MAX_RETRIES_PER_CALL = _parse_int_env("GROQ_MAX_RETRIES_PER_CALL", 3)
 
+# Phase 2 WS6 (L1, L2, L4, L5): admission control, not concurrency.
+# John's decision 29 Dec 2026: turns run one at a time. The free tier
+# cannot run 5 concurrent turns (the first-call burst alone breaches
+# the 8,000 TPM limit), so excess turns are answered immediately with
+# 429 instead of burning quota for 30 seconds and then 504. Raising
+# the tier means setting CHAT_MAX_CONCURRENT_TURNS higher in Render
+# only, plus a paid Groq tier with the headroom; no code change.
+# CHAT_ADMISSION_RETRY_AFTER_SECONDS is the fallback N for the
+# try-again message when no running turn is tracked (defensive only;
+# normally N comes from the running turn's remaining route budget).
+CHAT_MAX_CONCURRENT_TURNS = _parse_int_env(
+    "CHAT_MAX_CONCURRENT_TURNS", 1)
+CHAT_ADMISSION_RETRY_AFTER_SECONDS = _parse_int_env(
+    "CHAT_ADMISSION_RETRY_AFTER_SECONDS", 30)
+
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
 EMBEDDING_MODEL_API_KEY = os.environ.get(
