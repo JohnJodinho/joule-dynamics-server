@@ -81,6 +81,88 @@ async def _compile_market_digest(market: str) -> str:
     return body
 
 
+DEFAULT_DIGEST_HOUR_UTC = 8
+
+_COLUMNS_WITH_TIMEZONE = (
+    "id, email, criteria, unsubscribe_token, last_fired_at, digest_hour, "
+    "subscriber_timezone"
+)
+_COLUMNS_WITHOUT_TIMEZONE = (
+    "id, email, criteria, unsubscribe_token, last_fired_at, digest_hour"
+)
+
+
+def _fetch_digest_subs(client):
+    """Fetch active confirmed digest subscriptions, tolerating a
+    missing subscriber_timezone column. Phase 2 WS5 (G3): the column
+    lands with the pending migration; until then the select retries
+    without it, so digests keep sending."""
+    try:
+        result = (
+            client.table("alert_subscriptions")
+            .select(_COLUMNS_WITH_TIMEZONE)
+            .eq("status", "active")
+            .eq("confirmed", True)
+            .eq("criteria_type", "digest")
+            .execute()
+        )
+        return result.data or []
+    except Exception as exc:
+        text = str(exc)
+        if "subscriber_timezone" not in text:
+            raise
+        logger.warning(
+            "[digest] subscriber_timezone column missing; fetching "
+            "digest subs without it")
+        result = (
+            client.table("alert_subscriptions")
+            .select(_COLUMNS_WITHOUT_TIMEZONE)
+            .eq("status", "active")
+            .eq("confirmed", True)
+            .eq("criteria_type", "digest")
+            .execute()
+        )
+        return result.data or []
+
+
+def backfill_missing_digest_hours(client=None) -> int:
+    """Give every active confirmed digest row without a chosen hour
+    the default 08:00 UTC, and log each one. Phase 2 WS5 (G3):
+    legacy rows with a NULL digest_hour used to be skipped forever
+    with an error log; now they are sent at the default hour instead.
+    Returns the number of rows backfilled.
+    """
+    client = client or _get_service_client()
+    try:
+        result = (
+            client.table("alert_subscriptions")
+            .select("id")
+            .eq("status", "active")
+            .eq("confirmed", True)
+            .eq("criteria_type", "digest")
+            .is_("digest_hour", "null")
+            .execute()
+        )
+    except Exception as exc:
+        logger.error(f"[digest] backfill fetch failed: {exc}")
+        return 0
+    rows = result.data or []
+    count = 0
+    for row in rows:
+        try:
+            client.table("alert_subscriptions").update({
+                "digest_hour": DEFAULT_DIGEST_HOUR_UTC,
+            }).eq("id", row["id"]).execute()
+            count += 1
+            logger.info(
+                "[digest] backfilled missing digest_hour to 08:00 UTC "
+                f"for subscription {row['id']}")
+        except Exception as exc:
+            logger.error(
+                f"[digest] backfill failed for subscription {row['id']}: {exc}")
+    return count
+
+
 async def send_pending_digests(now: datetime | None = None) -> dict:
     """Send digests whose chosen hour has come round since the last send.
 
@@ -94,22 +176,18 @@ async def send_pending_digests(now: datetime | None = None) -> dict:
     run_id = new_run_id()
     log_heartbeat("digest", run_id, "start", "started")
     client = _get_service_client()
+    # Phase 2 WS5 (G3): legacy rows with no chosen hour get the
+    # default 08:00 UTC before the run, instead of being skipped
+    # forever with an error log.
+    backfill_missing_digest_hours(client)
     try:
-        result = (
-            client.table("alert_subscriptions")
-            .select("id, email, criteria, unsubscribe_token, last_fired_at, digest_hour")
-            .eq("status", "active")
-            .eq("confirmed", True)
-            .eq("criteria_type", "digest")
-            .execute()
-        )
+        subs = _fetch_digest_subs(client)
     except Exception as exc:
         logger.error(f"[digest] failed to fetch digest subs: {exc}")
         log_heartbeat("digest", run_id, "complete", "error", error=str(exc))
         return {"status": "error", "message": str(exc),
                 "checked": 0, "sent": 0, "failed": 0}
 
-    subs = result.data or []
     sent_count = 0
     checked_count = 0
     failed_count = 0

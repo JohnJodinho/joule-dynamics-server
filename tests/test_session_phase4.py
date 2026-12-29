@@ -293,7 +293,10 @@ def test_ttl_expiry_returns_empty_and_400(api_client, fake_db):
         json={"message": "hello", "session_id": _sign(raw_id)},
     )
     assert res.status_code == 400
-    assert res.json()["error"]["code"] == "INVALID_SESSION"
+    # Phase 2 WS5 (G1, Q2): an expired session gets its own code and
+    # the expired wording, not the invalid-session answer.
+    assert res.json()["error"]["code"] == "SESSION_EXPIRED"
+    assert "expired" in res.json()["error"]["message"]
 
 
 def test_ten_message_cap_trims(fake_db):

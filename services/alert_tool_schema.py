@@ -13,8 +13,9 @@ CREATE_ALERT_SUBSCRIPTION_TOOL = {
         "description": (
             "Create a PENDING alert subscription. Never call until you have: "
             "condition type, target (market or property), and email address. "
-            "For a digest, also ask which hour of day (0 to 23, UTC) the "
-            "subscriber wants it sent, and pass it as digest_hour. "
+            "For a digest, also ask which hour of day (0 to 23, West "
+            "Africa Time) the subscriber wants it sent, and pass it as "
+            "digest_hour. "
             "Does not activate the alert. Confirmation happens via email link."
         ),
         "parameters": {
@@ -49,8 +50,9 @@ CREATE_ALERT_SUBSCRIPTION_TOOL = {
                     "minimum": 0,
                     "maximum": 23,
                     "description": (
-                        "Digest only: the hour of day in UTC, chosen by the "
-                        "subscriber, at which the digest is sent"
+                        "Digest only: the hour of day in West Africa Time "
+                        "(WAT, UTC+1), chosen by the subscriber, at which "
+                        "the digest is sent"
                     ),
                 },
                 "raw_request_text": {

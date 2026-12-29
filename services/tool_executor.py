@@ -80,10 +80,17 @@ def _geocode_handler(func_args: dict) -> dict:
 
 
 async def _data_export_handler(func_args: dict) -> dict:
-    """Uploads export markdown to Appwrite storage."""
+    """Uploads export content to Appwrite storage.
+
+    Phase 2 WS5 (G5): the format the model asked for is honoured;
+    "csv" writes a CSV file, anything else writes Markdown.
+    """
     from services.appwrite_service import upload_document_to_appwrite
     content = func_args.get("content", "")
-    return await upload_document_to_appwrite(content, "md")
+    fmt = func_args.get("format") or "md"
+    if fmt not in ("md", "csv"):
+        fmt = "md"
+    return await upload_document_to_appwrite(content, fmt)
 
 
 async def _alert_subscription_handler(func_args: dict) -> dict:

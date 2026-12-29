@@ -10,13 +10,16 @@ from typing import AsyncIterator
 
 from langfuse import get_client, observe, propagate_attributes
 
+from config import GROQ_THIRD_SYNTHESIS_MODEL
 from services.groq_client import (
-    GROQ_FALLBACK_ROUTE_MODEL,
     GROQ_FALLBACK_SYNTHESIS_MODEL,
     GROQ_ROUTE_MODEL,
     GROQ_SYNTHESIS_MODEL,
+    GROQ_CALL_TIMEOUT_SECONDS,
     BudgetExhausted,
+    DailyLimitExceeded,
     MainModelBudget,
+    classify_rate_limit,
     extract_failed_generation,
     groq_call,
     groq_client as _gc,
@@ -30,14 +33,17 @@ from services.observability import (
 )
 from services.prompts import PULSE_GREETING, build_system_prompt
 from services.query_router import classify_query
-from services.session import append_message, get_context_window
+from services.session import append_message, get_context_window, get_history
 from services.stream_utils import (
     compress_for_history,
     extract_clarification_options,
     strip_internal_model_markers,
     strip_internal_tokens,
 )
-from services.supabase_service import search_methodology_rag
+from services.supabase_service import (
+    MethodologyRetrievalError,
+    search_methodology_rag,
+)
 from services.tool_compressor import compress_tool_output
 from services.tool_executor import (
     execute_tool_by_name,
@@ -50,6 +56,7 @@ from services.tools import (
     COMMERCIAL_TOOLS,
     SUGGEST_ACTIONS_TOOL,
     discover_tools,
+    last_discovery_degraded,
 )
 
 logger = setup_logger(__name__)
@@ -95,6 +102,65 @@ def _log_cap_hit(budget: MainModelBudget, phase: str, model: str) -> None:
     details = budget.note_cap_hit(phase, model)
     if details is not None:
         logger.info("[agent_loop] cap_hit", extra={"details": details})
+
+
+def _log_model_answered(model: str, phase: str) -> None:
+    """One row when a backup model answers a phase (retrieval,
+    synthesis, streaming synthesis). Phase 2 WS5 (FM6, Q10): the user
+    is never told an answer came from the backup model, but the log
+    names it, so a fallback firing is visible without reading the
+    per-attempt Groq rows. Main-model answers are already on the
+    [groq_call] rows, so only fallback answers are logged here."""
+    if model == GROQ_SYNTHESIS_MODEL:
+        return
+    logger.info(
+        "[agent_loop] model_answered",
+        extra={"details": {
+            "model": model,
+            "phase": phase,
+            "fallback": True,
+        }},
+    )
+
+
+# Phase 2 WS5 (FM3): the exact reply for a methodology turn whose
+# retrieval failed. The search service is down, so the turn must not
+# answer from its own knowledge as if it had looked documents up.
+_REPLY_RETRIEVAL_FAILED = (
+    "The search service is down, so I cannot look up documents right "
+    "now. Please try again in a few minutes."
+)
+
+# Phase 2 WS5 (FM3): the notice for a turn that ran with the reduced
+# tool set because tool discovery failed.
+_NOTICE_DISCOVERY_DEGRADED = (
+    "Note: the search service was unavailable, so this answer used a "
+    "reduced set of tools."
+)
+
+# Phase 2 WS5 (G1): the notice for the first trim in a session. It is
+# prepended to the reply, so it survives the 400 character history
+# compression and the once-per-session check below can find it in the
+# stored history.
+_TRIM_NOTICE = (
+    "Note: this chat only keeps the last 10 messages, so earlier "
+    "turns have dropped out of view."
+)
+_TRIM_NOTICE_MARKER = "only keeps the last 10 messages"
+
+
+def _trim_notice_shown(session_id: str) -> bool:
+    """True when a stored assistant message already carries the trim
+    notice, so the notice is added once per session and never again."""
+    try:
+        history = get_history(session_id)
+    except Exception:
+        return False
+    return any(
+        _TRIM_NOTICE_MARKER in (msg.get("content") or "")
+        for msg in history
+        if msg.get("role") == "assistant"
+    )
 
 # BE-06: recovered tool calls get a counter id, not a time based one,
 # so the id is stable for the same turn instead of depending on the
@@ -211,11 +277,19 @@ async def _call_retrieval_model(messages: list[dict], active_tools: list, round_
                 top_p=0.9,
                 budget=budget,
             )
+            _log_model_answered(model, "retrieval")
             return res.choices[0].message
         except BudgetExhausted:
             if budget is not None:
                 _log_cap_hit(budget, "retrieval", model)
             budget_exhausted_models += 1
+            continue
+        except DailyLimitExceeded:
+            # A daily limit is never retried inside groq_call; the
+            # next model in the chain is tried at once. When every
+            # model reports it, synthesis raises it to the route.
+            logger.warning(
+                f"[agent_loop] {model} daily limit round={round_num}")
             continue
         except Exception as exc:
             recovered = await _recover_failed_generation(exc, messages, tool_results)
@@ -319,14 +393,84 @@ def _choose_directive(tool_results: list) -> dict:
     return _SYNTHESIS_DIRECTIVE
 
 
-def _extract_early_prose(msg: object, round_num: int) -> str | None:
-    """Extract cleaned prose if model responded without tool calls on round 1."""
+def _extract_early_prose(msg: object, round_num: int, active_tools: list | None = None) -> str | None:
+    """Extract cleaned prose if model responded without tool calls on round 1.
+
+    Phase 2 WS5 (G5): a refusal in prose never ends the turn when the
+    export tool is available. The model is supposed to call the tool,
+    not answer from its own knowledge, so a refusal returns None and
+    the loop gives it another round instead.
+    """
     if round_num != 1:
         return None
     content = getattr(msg, "content", None)
     if not content:
         return None
+    if _suppressed_refusal(content, active_tools):
+        return None
     return strip_internal_model_markers(content)
+
+
+_REFUSAL_MARKERS = (
+    "i don't have that information",
+    "i do not have that information",
+    "i don't have access to that information",
+)
+
+
+def _looks_like_refusal(content: str) -> bool:
+    """True when the text is the zero-guessing refusal line from the
+    system prompt, rather than a real answer."""
+    lowered = (content or "").lower()
+    return any(marker in lowered for marker in _REFUSAL_MARKERS)
+
+
+def _has_tool(active_tools: list | None, tool_name: str) -> bool:
+    """True when the named tool is among the tools for this turn."""
+    if not active_tools:
+        return False
+    for tool in active_tools:
+        try:
+            if tool["function"]["name"] == tool_name:
+                return True
+        except (KeyError, TypeError):
+            continue
+    return False
+
+
+def _suppressed_refusal(content: str, active_tools: list | None) -> bool:
+    """True when the model refused in prose while the export tool was
+    available. The refusal must not end the turn: the loop runs
+    another round so the model can call the tool instead."""
+    return (_looks_like_refusal(content)
+            and _has_tool(active_tools, "generate_data_export"))
+
+
+def _slim_tool_schemas(tools: list) -> list:
+    """Shortens tool schemas for retrieval rounds after the first.
+
+    Phase 2 WS5 (G6): the first round carries the full schemas, so
+    the model picks tools with complete descriptions. Later rounds
+    carry the same tools with descriptions cut to a short form, which
+    saves prompt tokens without dropping any tool. Parameter names,
+    types and enums are kept, so calls stay well formed.
+    """
+    import copy
+
+    slimmed = copy.deepcopy(tools)
+    for tool in slimmed:
+        fn = tool.get("function", {})
+        description = fn.get("description", "")
+        if len(description) > 120:
+            fn["description"] = description[:117].rsplit(" ", 1)[0] + "..."
+        params = fn.get("parameters", {}).get("properties", {})
+        for prop in params.values():
+            if not isinstance(prop, dict):
+                continue
+            text = prop.get("description", "")
+            if len(text) > 80:
+                prop["description"] = text[:77].rsplit(" ", 1)[0] + "..."
+    return slimmed
 
 
 def _synthesis_failure_text(directive: dict | None) -> str:
@@ -358,7 +502,19 @@ async def _synthesize_markdown(messages: list[dict], directive: dict | None = No
     directive = directive or _SYNTHESIS_DIRECTIVE
     synth_messages = list(messages) + [directive]
     recovery_tried = False
-    for model in [GROQ_SYNTHESIS_MODEL, GROQ_FALLBACK_SYNTHESIS_MODEL, GROQ_FALLBACK_ROUTE_MODEL]:
+    # Phase 2 WS5 (FM6): three distinct models, no model tried twice.
+    # The third is the route model, openai/gpt-oss-20b, which carries
+    # its own quota. When every model reports a daily limit, the
+    # DailyLimitExceeded is raised so the route answers with the daily
+    # message instead of the named synthesis failure reply.
+    synthesis_models = [
+        GROQ_SYNTHESIS_MODEL,
+        GROQ_FALLBACK_SYNTHESIS_MODEL,
+        GROQ_THIRD_SYNTHESIS_MODEL,
+    ]
+    daily_failures = 0
+    last_daily: DailyLimitExceeded | None = None
+    for model in synthesis_models:
         try:
             res = await groq_call(
                 model=model,
@@ -373,10 +529,16 @@ async def _synthesize_markdown(messages: list[dict], directive: dict | None = No
             raw = res.choices[0].message.content or ""
             cleaned = strip_internal_model_markers(raw)
             if cleaned:
+                _log_model_answered(model, "synthesis")
                 return cleaned
         except BudgetExhausted:
             if budget is not None:
                 _log_cap_hit(budget, "synthesis", model)
+            continue
+        except DailyLimitExceeded as exc:
+            logger.warning(f"[agent_loop] synthesis daily limit on {model}")
+            daily_failures += 1
+            last_daily = exc
             continue
         except Exception as exc:
             logger.warning(f"[agent_loop] synthesis failed on {model}: {exc}")
@@ -400,12 +562,20 @@ async def _synthesize_markdown(messages: list[dict], directive: dict | None = No
                         raw = res.choices[0].message.content or ""
                         cleaned = strip_internal_model_markers(raw)
                         if cleaned:
+                            _log_model_answered(model, "synthesis")
                             return cleaned
                     except BudgetExhausted:
                         if budget is not None:
                             _log_cap_hit(budget, "synthesis", model)
+                    except DailyLimitExceeded as retry_exc:
+                        logger.warning(
+                            f"[agent_loop] synthesis daily limit on {model} (retry)")
+                        daily_failures += 1
+                        last_daily = retry_exc
                     except Exception as retry_exc:
                         logger.warning(f"[agent_loop] synthesis retry failed on {model}: {retry_exc}")
+    if daily_failures == len(synthesis_models) and last_daily is not None:
+        raise last_daily
     return _synthesis_failure_text(directive)
 
 
@@ -442,9 +612,16 @@ async def run_agent_loop(
             _log_cap_hit(budget, "retrieval", GROQ_SYNTHESIS_MODEL)
             break
 
+        # Phase 2 WS5 (G6): the first round carries the full tool
+        # schemas; later rounds carry the shortened form.
+        tools_for_round = (
+            active_tools if round_num == 1
+            else _slim_tool_schemas(active_tools)
+        )
+
         try:
             msg = await _call_retrieval_model(
-                messages, active_tools, round_num, tool_results,
+                messages, tools_for_round, round_num, tool_results,
                 budget=budget)
         except BudgetExhausted:
             budget.rounds_skipped = True
@@ -455,11 +632,19 @@ async def run_agent_loop(
 
         tool_calls = getattr(msg, "tool_calls", None)
         if not tool_calls:
-            early_prose = _extract_early_prose(msg, round_num)
+            early_prose = _extract_early_prose(
+                msg, round_num, active_tools)
             if early_prose:
                 if suggested_actions_out is not None:
                     suggested_actions_out.extend(await resolve_actions_safely(user_query, early_prose, tool_results, budget))
                 return early_prose
+            # Phase 2 WS5 (G5): the model refused in prose on round 1
+            # while the export tool was available. Run another round
+            # so it can call the tool instead of ending on a refusal.
+            if (round_num == 1
+                    and _suppressed_refusal(
+                        getattr(msg, "content", "") or "", active_tools)):
+                continue
             break
 
         messages.append(normalize_assistant_message(msg))
@@ -503,9 +688,25 @@ async def _stream_synthesis(synth_messages: list[dict], loop: asyncio.AbstractEv
     model attempts and spent before the call is sent, so a cap
     enforced in groq_call also covers streaming synthesis. A model
     whose counter is empty is skipped for the next model at once.
+
+    Phase 2 WS5 (FM5): each model attempt is bounded by the 30 second
+    per-call timeout, so a hung upstream call cannot stall the stream
+    indefinitely; the route's own 30 second budget is the outer bound.
+    Phase 2 WS5 (FM6): the chain is three distinct models, the third
+    being the route model. When every model reports a daily limit, the
+    DailyLimitExceeded is raised so the route answers with the daily
+    message instead of a streamed fallback token.
     """
     synthesis_succeeded = False
-    for model in [GROQ_SYNTHESIS_MODEL, GROQ_FALLBACK_SYNTHESIS_MODEL, GROQ_FALLBACK_ROUTE_MODEL]:
+    # Phase 2 WS5 (FM6): three distinct models, no model tried twice.
+    synthesis_models = [
+        GROQ_SYNTHESIS_MODEL,
+        GROQ_FALLBACK_SYNTHESIS_MODEL,
+        GROQ_THIRD_SYNTHESIS_MODEL,
+    ]
+    daily_failures = 0
+    last_daily: DailyLimitExceeded | None = None
+    for model in synthesis_models:
         if budget is not None:
             try:
                 budget.acquire(model)
@@ -513,19 +714,22 @@ async def _stream_synthesis(synth_messages: list[dict], loop: asyncio.AbstractEv
                 _log_cap_hit(budget, "synthesis", model)
                 continue
         try:
-            stream = await loop.run_in_executor(
-                None,
-                lambda m=model: _gc.chat.completions.create(
-                    model=m,
-                    messages=synth_messages,
-                    temperature=0.2,
-                    # BE-06: same seed and top_p as the non-streaming
-                    # synthesis path, so streamed turns are deterministic.
-                    seed=42,
-                    top_p=0.9,
-                    max_tokens=3500,
-                    stream=True,
+            stream = await asyncio.wait_for(
+                loop.run_in_executor(
+                    None,
+                    lambda m=model: _gc.chat.completions.create(
+                        model=m,
+                        messages=synth_messages,
+                        temperature=0.2,
+                        # BE-06: same seed and top_p as the non-streaming
+                        # synthesis path, so streamed turns are deterministic.
+                        seed=42,
+                        top_p=0.9,
+                        max_tokens=3500,
+                        stream=True,
+                    ),
                 ),
+                timeout=GROQ_CALL_TIMEOUT_SECONDS,
             )
 
             def _raw_deltas():
@@ -539,11 +743,30 @@ async def _stream_synthesis(synth_messages: list[dict], loop: asyncio.AbstractEv
                     yield {"type": "token", "token": clean_token}
 
             synthesis_succeeded = True
+            _log_model_answered(model, "streaming_synthesis")
             break
+        except asyncio.TimeoutError:
+            logger.warning(
+                f"[stream_loop] synthesis timed out on {model} after "
+                f"{GROQ_CALL_TIMEOUT_SECONDS}s")
         except Exception as exc:
-            logger.warning(f"[stream_loop] synthesis failed on {model}: {exc}")
+            # The SDK raises a raw 429 here, not DailyLimitExceeded
+            # (this path bypasses groq_call), so the error is
+            # classified here: a daily limit counts toward the
+            # all-models-daily outcome, anything else moves on.
+            if classify_rate_limit(exc) == "daily":
+                logger.warning(
+                    f"[stream_loop] synthesis daily limit on {model}")
+                daily_failures += 1
+                last_daily = DailyLimitExceeded(
+                    model=model, message=str(exc))
+            else:
+                logger.warning(
+                    f"[stream_loop] synthesis failed on {model}: {exc}")
 
     if not synthesis_succeeded:
+        if daily_failures == len(synthesis_models) and last_daily is not None:
+            raise last_daily
         yield {"type": "token", "token": _REPLY_FALLBACK}
 
 
@@ -622,9 +845,16 @@ async def run_agent_loop_streaming(
             _log_cap_hit(budget, "retrieval", GROQ_SYNTHESIS_MODEL)
             break
 
+        # Phase 2 WS5 (G6): the first round carries the full tool
+        # schemas; later rounds carry the shortened form.
+        tools_for_round = (
+            active_tools if round_num == 1
+            else _slim_tool_schemas(active_tools)
+        )
+
         try:
             msg = await _call_retrieval_model(
-                messages, active_tools, round_num, tool_results,
+                messages, tools_for_round, round_num, tool_results,
                 budget=budget)
         except BudgetExhausted:
             budget.rounds_skipped = True
@@ -635,7 +865,8 @@ async def run_agent_loop_streaming(
 
         tool_calls = getattr(msg, "tool_calls", None)
         if not tool_calls:
-            early_prose = _extract_early_prose(msg, round_num)
+            early_prose = _extract_early_prose(
+                msg, round_num, active_tools)
             if early_prose:
                 yield {"type": "token", "token": early_prose}
                 actions = await resolve_actions_safely(user_query, early_prose, tool_results, budget)
@@ -650,6 +881,13 @@ async def run_agent_loop_streaming(
                     "degraded": bool(budget.degraded) if budget is not None else False,
                 }
                 return
+            # Phase 2 WS5 (G5): the model refused in prose on round 1
+            # while the export tool was available. Run another round
+            # so it can call the tool instead of ending on a refusal.
+            if (round_num == 1
+                    and _suppressed_refusal(
+                        getattr(msg, "content", "") or "", active_tools)):
+                continue
             break
 
         messages.append(normalize_assistant_message(msg))
@@ -684,24 +922,44 @@ async def run_agent_loop_streaming(
 async def _build_chat_messages(user_query: str, session_id: str, session_context: dict, classification: str) -> tuple:
     """Build system prompt with live markets, context window, and RAG methodology if applicable.
 
-    Returns (messages, sources): sources are the methodology section
-    titles the RAG step used, for the chat response (RAG-02). User text,
-    tool output and RAG chunks travel inside labelled delimiters, and the
-    system prompt states that delimited text is data, not instructions
-    (SEC-05).
+    Returns (messages, sources, retrieval_failed, trimmed): sources
+    are the methodology section titles the RAG step used, for the chat
+    response (RAG-02); retrieval_failed is True when the methodology
+    lookup failed and the turn must answer with the contract message;
+    trimmed is True when storing the user message dropped older
+    messages past the 10-message cap. User text, tool output and RAG
+    chunks travel inside labelled delimiters, and the system prompt
+    states that delimited text is data, not instructions (SEC-05).
     """
-    rag_chunks = await search_methodology_rag(user_query) if classification in ("PATH_B", "BOTH", "COMMERCIAL_HANDOFF") else []
+    retrieval_failed = False
+    rag_chunks: list = []
+    if classification in ("PATH_B", "BOTH", "COMMERCIAL_HANDOFF"):
+        try:
+            rag_chunks = await search_methodology_rag(user_query)
+        except MethodologyRetrievalError as exc:
+            # Phase 2 WS5 (FM3): the failure is a signal, not an
+            # empty result. The caller answers with the contract
+            # message instead of an ungrounded answer.
+            logger.error(f"Methodology RAG retrieval failed: {exc}")
+            retrieval_failed = True
+            rag_chunks = []
     sources = [chunk["section_title"] for chunk in rag_chunks]
-    system_prompt = build_system_prompt(classification, markets=market_registry.get_markets())
+    system_prompt = build_system_prompt(
+        classification, markets=market_registry.get_markets(),
+        user_query=user_query)
     user_msg = (
         f"User Context Filters: {json.dumps(session_context)}\n"
         f"<user_query>\n{user_query}\n</user_query>"
     )
-    append_message(session_id, {"role": "user", "content": user_msg})
+    # append_message reports whether storing this message trimmed
+    # older messages past the 10-message cap (Phase 2 WS5, G1).
+    trimmed = append_message(session_id, {"role": "user", "content": user_msg})
 
     messages: list[dict] = [
         {"role": "system", "content": system_prompt},
-        *get_context_window(session_id),
+        # Phase 2 WS5 (G6): the history window sent to the model is
+        # 4 messages, not 6, cutting prompt tokens on every call.
+        *get_context_window(session_id, limit=4),
     ]
     if rag_chunks:
         delimited = "\n---\n".join(
@@ -736,7 +994,7 @@ async def _build_chat_messages(user_query: str, session_id: str, session_context
                 "the user means when this one is selected."
             ),
         })
-    return messages, sources
+    return messages, sources, retrieval_failed, trimmed
 
 
 _STATIC_TOOLS_MAP = {
@@ -745,12 +1003,39 @@ _STATIC_TOOLS_MAP = {
 }
 
 
+class _ToolList(list):
+    """A tool list carrying whether discovery fell back to the
+    hardcoded tools (Phase 2 WS5, FM3). It is still a plain list for
+    every existing caller; the agent loop reads .degraded to surface
+    the notice on the reply."""
+
+    degraded: bool = False
+
+
+_EXPORT_TRIGGERS = ("download", "export", "save", "csv", "report")
+
+
+def _looks_like_export_request(text: str) -> bool:
+    """True when the text asks for a download, export, save, CSV or
+    report file. Used to decide whether the export tool rides on the
+    turn at all (Phase 2 WS5, G6): turns that never mention an export
+    do not pay the export schema's tokens on every call."""
+    lowered = (text or "").lower()
+    return any(trigger in lowered for trigger in _EXPORT_TRIGGERS)
+
+
 def _resolve_active_tools(classification: str, user_query: str, messages: list[dict], tool_categories: list[str]) -> list[dict] | None:
     """Resolve and filter available tools using semantic discovery and category gating.
 
     BE-05: the PATH_A/BOTH branch embeds the query with a blocking HTTP
     call. Both async callers run this whole function in the default
     executor (asyncio.to_thread), so discovery never stalls the loop.
+
+    Phase 2 WS5 (FM3): the returned list carries .degraded, True when
+    discovery failed and the three hardcoded tools were used instead.
+    Phase 2 WS5 (G6): the export tool is attached only when the turn
+    asks for a download, export, save, CSV or report file, so other
+    turns do not carry its schema on every call.
     """
     if classification in ("PATH_A", "BOTH"):
         discovery_query = user_query
@@ -759,13 +1044,21 @@ def _resolve_active_tools(classification: str, user_query: str, messages: list[d
                 if prev_msg.get("role") == "user":
                     discovery_query = f"{prev_msg.get('content', '')} {user_query}"
                     break
-        return discover_tools(discovery_query, categories=tool_categories, top_k=4)
+        tools = discover_tools(
+            discovery_query, categories=tool_categories, top_k=4,
+            include_export=_looks_like_export_request(discovery_query))
+        result = _ToolList(tools)
+        result.degraded = last_discovery_degraded()
+        return result
 
     if classification == "ALERT_SUBSCRIPTION":
         from services.alert_tool_schema import CREATE_ALERT_SUBSCRIPTION_TOOL
-        return [CREATE_ALERT_SUBSCRIPTION_TOOL]
+        return _ToolList([CREATE_ALERT_SUBSCRIPTION_TOOL])
 
-    return _STATIC_TOOLS_MAP.get(classification)
+    static_tools = _STATIC_TOOLS_MAP.get(classification)
+    if static_tools is None:
+        return None
+    return _ToolList(static_tools)
 
 
 @observe(name="process-chat")
@@ -787,7 +1080,9 @@ async def process_chat_message(
         get_client().update_current_span(input=user_query)
 
         recent_history = get_context_window(session_id, limit=4)
-        classification, tool_categories = await classify_query(user_query, recent_history=recent_history)
+        classification, tool_categories = await classify_query(
+            user_query, recent_history=recent_history,
+            turn_deadline=budget.turn_deadline)
 
         if classification in _FIXED_RESPONSES:
             reply = _FIXED_RESPONSES[classification]
@@ -795,11 +1090,35 @@ async def process_chat_message(
             _log_db_summary(classification)
             return {"reply": reply, "path_used": classification, "tools_called": [], "suggested_actions": [], "sources": [], "degraded": False, "notice": "", "cap_hit": False}
 
-        messages, sources = await _build_chat_messages(user_query, session_id, session_context, classification)
+        messages, sources, retrieval_failed, trimmed = await _build_chat_messages(user_query, session_id, session_context, classification)
         active_tools = await asyncio.to_thread(
             _resolve_active_tools, classification, user_query,
             messages, tool_categories,
         )
+        discovery_degraded = bool(getattr(active_tools, "degraded", False))
+
+        # Phase 2 WS5 (G1): the trim notice, prepended once per
+        # session, so it survives history compression.
+        leading_notice = ""
+        if trimmed and not _trim_notice_shown(session_id):
+            leading_notice = _TRIM_NOTICE
+
+        if retrieval_failed and classification in ("PATH_B", "BOTH"):
+            # Phase 2 WS5 (FM3): a methodology turn whose retrieval
+            # failed answers with the contract message, never an
+            # ungrounded answer. The user message is already stored;
+            # the contract reply is stored too, so history stays
+            # coherent.
+            reply = _REPLY_RETRIEVAL_FAILED
+            if leading_notice:
+                reply = f"{leading_notice}\n\n{reply}"
+            append_message(session_id, {
+                "role": "assistant",
+                "content": compress_for_history(reply),
+            })
+            get_client().update_current_span(output=reply)
+            _log_db_summary(classification)
+            return {"reply": reply, "path_used": classification, "tools_called": [], "suggested_actions": [], "sources": [], "degraded": True, "notice": _REPLY_RETRIEVAL_FAILED, "cap_hit": False}
 
         tool_results: list[dict] = []
         suggested_actions_list: list[str] = []
@@ -810,6 +1129,23 @@ async def process_chat_message(
 
         if not final_reply or final_reply.strip().startswith('{"name":') or final_reply.strip().startswith("<function="):
             final_reply = _REPLY_FALLBACK
+
+        # Phase 2 WS5 (FM3): a turn that ran with the reduced tool
+        # set, or whose methodology lookup failed on a commercial
+        # handoff, says so on the reply. The user is never told when
+        # an answer came from the backup model (Q10), so no model
+        # notice is added here.
+        trailing_notices: list[str] = []
+        if discovery_degraded:
+            trailing_notices.append(_NOTICE_DISCOVERY_DEGRADED)
+        if retrieval_failed:
+            trailing_notices.append(
+                "Note: the methodology lookup was unavailable, so this "
+                "answer does not cite methodology sections.")
+        if leading_notice:
+            final_reply = f"{leading_notice}\n\n{final_reply}"
+        if trailing_notices:
+            final_reply = f"{final_reply}\n\n" + "\n\n".join(trailing_notices)
 
         append_message(session_id, {
             "role": "assistant",
@@ -822,14 +1158,17 @@ async def process_chat_message(
         get_client().update_current_span(output=final_reply)
 
         _log_db_summary(classification)
+        notices = [n for n in [budget.notice, *trailing_notices] if n]
+        if leading_notice:
+            notices.append(leading_notice)
         return {
             "reply": final_reply,
             "path_used": classification,
             "tools_called": tool_results,
             "suggested_actions": all_actions,
             "sources": sources,
-            "degraded": budget.degraded,
-            "notice": budget.notice,
+            "degraded": budget.degraded or bool(trailing_notices) or bool(leading_notice),
+            "notice": "\n\n".join(notices),
             "cap_hit": budget.cap_hit,
         }
 
@@ -849,7 +1188,9 @@ async def stream_chat_message(
         turn_deadline=time.monotonic() + _ROUTE_BUDGET_SECONDS)
     with propagate_attributes(session_id=session_id, tags=["real-estate-chat", "stream"]):
         recent_history = get_context_window(session_id, limit=4)
-        classification, tool_categories = await classify_query(user_query, recent_history=recent_history)
+        classification, tool_categories = await classify_query(
+            user_query, recent_history=recent_history,
+            turn_deadline=budget.turn_deadline)
         yield {"type": "status", "classification": classification}
 
         if classification in _FIXED_RESPONSES:
@@ -859,19 +1200,57 @@ async def stream_chat_message(
             _log_db_summary(classification)
             return
 
-        messages, sources = await _build_chat_messages(user_query, session_id, session_context, classification)
+        messages, sources, retrieval_failed, trimmed = await _build_chat_messages(user_query, session_id, session_context, classification)
         active_tools = await asyncio.to_thread(
             _resolve_active_tools, classification, user_query,
             messages, tool_categories,
         )
+        discovery_degraded = bool(getattr(active_tools, "degraded", False))
 
         tool_results: list[dict] = []
         full_reply_parts: list[str] = []
+
+        # Phase 2 WS5 (G1): the trim notice, streamed first and once
+        # per session, so it survives history compression. It is
+        # collected with the reply tokens, so the stored reply carries
+        # it and the once-per-session check finds it later.
+        if trimmed and not _trim_notice_shown(session_id):
+            trim_token = f"{_TRIM_NOTICE}\n\n"
+            full_reply_parts.append(trim_token)
+            yield {"type": "token", "token": trim_token}
+
+        if retrieval_failed and classification in ("PATH_B", "BOTH"):
+            # Phase 2 WS5 (FM3): the contract message, streamed as
+            # the reply, then done. Never an ungrounded answer.
+            yield {"type": "token", "token": _REPLY_RETRIEVAL_FAILED}
+            full_reply_parts.append(_REPLY_RETRIEVAL_FAILED)
+            append_message(session_id, {
+                "role": "assistant",
+                "content": compress_for_history("".join(full_reply_parts)),
+            })
+            yield {"type": "done", "tools_called": [], "suggested_actions": [], "path_used": classification, "sources": [], "cap_hit": False, "degraded": True}
+            _log_db_summary(classification)
+            return
 
         async for event in run_agent_loop_streaming(messages, active_tools, tool_results, user_query=user_query, sources=sources, budget=budget, has_context_data=bool(sources)):
             if event["type"] == "token":
                 full_reply_parts.append(event["token"])
             yield event
+
+        # Phase 2 WS5 (FM3): the degraded notices stream as final
+        # tokens before the reply is stored, so the streamed reply
+        # carries them like the non-streaming one.
+        trailing_notices: list[str] = []
+        if discovery_degraded:
+            trailing_notices.append(_NOTICE_DISCOVERY_DEGRADED)
+        if retrieval_failed:
+            trailing_notices.append(
+                "Note: the methodology lookup was unavailable, so this "
+                "answer does not cite methodology sections.")
+        for notice in trailing_notices:
+            token = f"\n\n{notice}"
+            full_reply_parts.append(token)
+            yield {"type": "token", "token": token}
 
         full_reply = "".join(full_reply_parts)
         if full_reply:

@@ -341,8 +341,10 @@ class TestAlertService:
         assert result["status_code"] == 400 and client.inserted == []
         result = self._create(client, criteria_type="digest",
                               criteria={"market": "Lagos", "frequency": "daily",
-                                        "digest_hour": 7})
+                                        "digest_hour": 8})
         assert result["status"] == "pending"
+        # Phase 2 WS5 (G3, Q4): the hour is asked in WAT and stored
+        # in UTC, so 8am WAT lands as hour 7.
         assert client.inserted[0]["digest_hour"] == 7
         assert "digest_hour" not in client.inserted[0]["criteria"]
 

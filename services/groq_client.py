@@ -236,6 +236,84 @@ _STRUCTURAL_ERROR_CODES = frozenset({
 _RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
 
 
+class DailyLimitExceeded(Exception):
+    """Raised when Groq answers 429 for the per-day limit (RPD).
+
+    A daily limit never recovers inside the turn, so it is never
+    retried: the caller moves to the next model at once, and when
+    every model reports it, the route answers with the daily message
+    instead of a timeout. Carries the model, the Groq error code and
+    the remaining request count from the response headers, so the log
+    row names the limit type.
+    """
+
+    def __init__(self, model: str, groq_code: str = "",
+                 remaining_requests=None, message: str = ""):
+        super().__init__(
+            message or f"Daily Groq limit reached for model={model}")
+        self.model = model
+        self.limit_type = "daily"
+        self.groq_code = groq_code
+        self.remaining_requests = remaining_requests
+
+
+def _groq_error_text(exc: Exception) -> str:
+    """The error message text Groq sent, from the body or the exception."""
+    body = getattr(exc, "body", {}) or {}
+    if isinstance(body, dict):
+        message = body.get("error", {}).get("message", "") or ""
+        if message:
+            return str(message)
+    return str(exc)
+
+
+def _groq_error_code(exc: Exception) -> str:
+    """The error code Groq sent, such as rate_limit_exceeded, or empty."""
+    body = getattr(exc, "body", {}) or {}
+    if isinstance(body, dict):
+        return str(body.get("error", {}).get("code", "") or "")
+    return ""
+
+
+_DAILY_LIMIT_MARKERS = (
+    "per day",
+    "requests per day",
+    "(rpd)",
+    "daily limit",
+    "daily quota",
+    "requests/day",
+)
+
+_PER_MINUTE_LIMIT_MARKERS = (
+    "per minute",
+    "requests per minute",
+    "tokens per minute",
+    "(rpm)",
+    "(tpm)",
+)
+
+
+def classify_rate_limit(exc: Exception) -> str | None:
+    """Names the limit type behind a Groq 429, or None when it is not
+    a rate limit at all.
+
+    Groq names the limit in the error message: a daily limit reads
+    "requests per day (RPD)" and a per-minute limit reads "requests
+    per minute (RPM)" or "tokens per minute (TPM)". The distinction
+    decides the retry: a daily limit is never retried, a per-minute
+    limit is retried once after the wait Groq names.
+    """
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status != 429:
+        return None
+    text = _groq_error_text(exc).lower()
+    if any(marker in text for marker in _DAILY_LIMIT_MARKERS):
+        return "daily"
+    if any(marker in text for marker in _PER_MINUTE_LIMIT_MARKERS):
+        return "per-minute"
+    return None
+
+
 def is_structural_error(exc: Exception) -> bool:
     """Return True if error is caused by bad payload/schema, NOT transient."""
     body = getattr(exc, "body", {}) or {}
@@ -251,8 +329,15 @@ def is_structural_error(exc: Exception) -> bool:
 
 
 def is_retryable_error(exc: Exception) -> bool:
-    """Return True if error is transient and worth retrying."""
+    """Return True if error is transient and worth retrying.
+
+    Phase 2 WS5 (FM4, L3): a daily-limit 429 is not retryable. The
+    quota is gone until the next day, so retrying only burns attempts
+    and stretches the turn toward the 30 second budget.
+    """
     if is_structural_error(exc):
+        return False
+    if classify_rate_limit(exc) == "daily":
         return False
     status = getattr(getattr(exc, "response", None), "status_code", None)
     if status in _RETRYABLE_HTTP_STATUSES:
@@ -326,6 +411,7 @@ async def groq_call(
     seed: int | None = None,
     top_p: float | None = None,
     budget: "MainModelBudget | None" = None,
+    turn_deadline: float | None = None,
 ):
     """
     Async Groq completion call with deterministic exponential backoff.
@@ -347,6 +433,15 @@ async def groq_call(
     429 the retry honours the wait Groq names instead of the fixed
     backoff, and no retry is started when the sleep plus a typical
     call would run past the turn deadline on the budget.
+
+    Phase 2 WS5 (FM4, L3): a daily-limit 429 raises
+    DailyLimitExceeded at once, with zero retries, and the log row
+    names the limit type and the remaining count from the response
+    headers. A per-minute 429 retries after the wait Groq names, and
+    no retry starts when the turn is already past about 20 seconds
+    (the deadline check below). turn_deadline is a time.monotonic()
+    value for callers that carry no budget, such as the router; the
+    budget deadline wins when both are given.
     """
     if max_retries is None:
         max_retries = GROQ_MAX_RETRIES_PER_CALL
@@ -362,6 +457,15 @@ async def groq_call(
     else:
         attempts_allowed = max_retries
         budget_limited = False
+
+    # The deadline no retry may cross: the budget deadline when the
+    # turn carries one, else the explicit turn_deadline from the
+    # caller. A turn at 20 seconds with a 6 second named wait plus a
+    # typical 5 second call would land past the 30 second budget, so
+    # the check below refuses the retry.
+    effective_deadline = turn_deadline
+    if budget is not None and budget.turn_deadline is not None:
+        effective_deadline = budget.turn_deadline
 
     for attempt in range(attempts_allowed):
         if budget is not None:
@@ -434,16 +538,54 @@ async def groq_call(
             last_exc = exc
             if is_structural_error(exc):
                 raise
+            # Phase 2 WS5 (FM4): a daily-limit 429 is never retried.
+            # Log the limit type, the Groq error code and the remaining
+            # count from the headers, then raise DailyLimitExceeded so
+            # the caller moves to the next model at once and the route
+            # can answer with the daily message when every model
+            # reports it.
+            if classify_rate_limit(exc) == "daily":
+                remaining = _ratelimit_remaining(_headers_from_error(exc))
+                logger.warning(
+                    f"[groq_call] {model} daily limit reached; not retrying",
+                    extra={"details": {
+                        "model": model,
+                        "status": "daily_limit",
+                        "limit_type": "daily",
+                        "groq_code": _groq_error_code(exc),
+                        **remaining,
+                    }},
+                )
+                raise DailyLimitExceeded(
+                    model=model,
+                    groq_code=_groq_error_code(exc),
+                    remaining_requests=remaining.get(
+                        "ratelimit_remaining_requests"),
+                    message=str(exc),
+                ) from exc
             if is_retryable_error(exc):
                 if attempt + 1 >= attempts_allowed:
                     break
                 delay = _retry_delay(exc, attempt, base_delay)
-                if budget is not None and budget.turn_deadline is not None:
+                if effective_deadline is not None:
                     if (time.monotonic() + delay + _TYPICAL_CALL_SECONDS
-                            > budget.turn_deadline):
+                            > effective_deadline):
                         # A retry that cannot finish inside the turn
                         # budget is never started; the caller moves on
                         # to the fallback model instead.
+                        logger.warning(
+                            f"[groq_call] {model} skipping retry: turn "
+                            f"past 20s, delay {delay:.1f}s would pass "
+                            "the deadline",
+                            extra={"details": {
+                                "model": model,
+                                "status": "retry_skipped_deadline",
+                                "limit_type": classify_rate_limit(exc),
+                                "groq_code": _groq_error_code(exc),
+                                **_ratelimit_remaining(
+                                    _headers_from_error(exc)),
+                            }},
+                        )
                         break
                 logger.warning(
                     f"[groq_call] {model} attempt {attempt + 1}/{attempts_allowed} "
@@ -453,6 +595,8 @@ async def groq_call(
                         "status": "retry",
                         "attempt": attempt + 1,
                         "max_retries": attempts_allowed,
+                        "limit_type": classify_rate_limit(exc),
+                        "groq_code": _groq_error_code(exc),
                         **_ratelimit_remaining(
                             _headers_from_error(exc)),
                     }},

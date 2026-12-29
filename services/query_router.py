@@ -7,6 +7,7 @@ import re
 
 from services.observability import setup_logger
 from services.groq_client import (
+    DailyLimitExceeded,
     groq_call,
     is_structural_error,
     GROQ_ROUTE_MODEL,
@@ -108,10 +109,21 @@ def _rescue_classification(
 async def classify_query(
     user_query: str,
     recent_history: list[dict] | None = None,
+    turn_deadline: float | None = None,
 ) -> tuple[str, list[str]]:
-    """Classify user query and extract tool categories for category gating with multi-turn awareness."""
+    """Classify user query and extract tool categories for category gating with multi-turn awareness.
+
+    Phase 2 WS5 (FM4): turn_deadline is the turn's 30 second budget
+    end, so a per-minute 429 late in the turn is not retried. When
+    both route models report a daily limit, the DailyLimitExceeded is
+    raised instead of silently defaulting to PATH_A: the turn cannot
+    be classified at all, and the route answers with the daily
+    message.
+    """
     messages = _build_router_messages(user_query, recent_history)
 
+    last_daily: DailyLimitExceeded | None = None
+    daily_failures = 0
     for model in [GROQ_ROUTE_MODEL, GROQ_FALLBACK_ROUTE_MODEL]:
         try:
             res = await groq_call(
@@ -121,6 +133,7 @@ async def classify_query(
                 temperature=0.0,
                 seed=42,
                 top_p=1.0,
+                turn_deadline=turn_deadline,
             )
             raw = res.choices[0].message.content or "{}"
             data = extract_json_from_text(raw)
@@ -140,11 +153,20 @@ async def classify_query(
             )
             return classification, tool_categories
 
+        except DailyLimitExceeded as exc:
+            # Both route models out of daily quota: the turn cannot
+            # be classified, so the daily limit surfaces instead of a
+            # silent PATH_A default.
+            logger.warning(f"[router] {model} daily limit: {exc}")
+            last_daily = exc
+            daily_failures += 1
         except Exception as exc:
             if is_structural_error(exc):
                 logger.warning(f"[router] structural error on {model}: {exc}")
             else:
                 logger.warning(f"[router] {model} failed, trying fallback: {exc}")
 
+    if daily_failures == 2 and last_daily is not None:
+        raise last_daily
     fallback_classification = _rescue_classification("PATH_A", user_query, recent_history)
     return fallback_classification, []

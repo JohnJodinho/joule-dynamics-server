@@ -7,6 +7,7 @@ this file. DISABLE_DB_LOGGING=1 is set by the test run, so setup_logger
 never attempts a Supabase write.
 """
 
+import pytest
 import asyncio
 import contextlib
 import json
@@ -375,8 +376,11 @@ def test_search_methodology_rag_failure_keeps_error_row(monkeypatch):
     fake = _FakeSupabase()
     monkeypatch.setattr(ss, "supabase", fake)
     with _captured(ss.logger) as records:
-        result = run(ss.search_methodology_rag("what do the cards mean?"))
-    assert result == []
+        # Phase 2 WS5 (FM3): the failure raises, so the caller
+        # answers with the contract message instead of an
+        # ungrounded answer.
+        with pytest.raises(ss.MethodologyRetrievalError):
+            run(ss.search_methodology_rag("what do the cards mean?"))
     assert any("Methodology RAG retrieval failed" in r.getMessage()
                for r in records)
     assert not [r for r in records

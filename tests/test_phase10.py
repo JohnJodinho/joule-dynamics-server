@@ -254,7 +254,7 @@ def test_build_chat_messages_adds_selected_property_directive(monkeypatch):
         "selected_property_id": "prop-9",
         "selected_property_name": "Sunset Flat",
     }
-    messages, sources = run(
+    messages, sources, _retrieval_failed, _trimmed = run(
         al._build_chat_messages("what is the rate trend", "sess-1", ctx, "PATH_A")
     )
     directive = [m for m in messages if m["role"] == "system"
@@ -270,7 +270,7 @@ def test_build_chat_messages_without_selection_adds_no_directive(monkeypatch):
     monkeypatch.setattr(al.market_registry, "get_markets", lambda: ["Lagos"])
     monkeypatch.setattr(al, "append_message", lambda *a: None)
     monkeypatch.setattr(al, "get_context_window", lambda *a, **k: [])
-    messages, _ = run(
+    messages, _sources, _retrieval_failed, _trimmed = run(
         al._build_chat_messages("hello", "sess-1", {}, "PATH_A")
     )
     assert len(messages) == 1
