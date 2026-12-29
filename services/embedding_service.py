@@ -17,6 +17,9 @@ import requests
 
 import config
 from config import EMBEDDING_API_BASE_URL, EMBEDDING_MODEL_API_KEY
+from services.observability import setup_logger
+
+logger = setup_logger(__name__)
 # BGE rejects input longer than 2048 characters rather than truncating it,
 # so callers must stay inside the limit. The client enforces it here.
 _MAX_INPUT_CHARS = 2048
@@ -42,6 +45,19 @@ def _request(method, url: str, **kwargs) -> requests.Response:
     for attempt in range(3):
         response = method(url, **kwargs)
         if response.status_code not in {429, 503, 504}:
+            # Phase 2 WS7 Tier 1: a request that retried and then
+            # succeeded used to be silent. Log one row so the
+            # transient failure is visible in app_logs and fires no
+            # Tier 3 notice.
+            if attempt > 0:
+                logger.info(
+                    "[embedding] request succeeded after retry",
+                    extra={"details": {
+                        "failure_point": "embed",
+                        "attempts": attempt + 1,
+                        "retried_status": response.status_code,
+                    }},
+                )
             response.raise_for_status()
             return response
         if attempt == 2:

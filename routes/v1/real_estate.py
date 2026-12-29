@@ -395,6 +395,10 @@ async def handle_real_estate_chat(payload: ChatRequest, request: Request):
             http_status=status.HTTP_504_GATEWAY_TIMEOUT,
         )
     except Exception as exc:
+        # Phase 2 WS7 Tier 3a: the first daily-limit 429 of the day
+        # notifies the operator. The user answer is unchanged.
+        if isinstance(exc, DailyLimitExceeded):
+            await _notify_daily_quota_exhausted_best_effort()
         return _handle_exception(exc, raw_id)
 
 
@@ -512,6 +516,9 @@ async def handle_real_estate_chat_stream(payload: ChatRequest, request: Request)
         except DailyLimitExceeded as exc:
             # Phase 2 WS5 (FM4): a daily-limit 429 ends the stream
             # with a named error event, not the generic stream error.
+            # Phase 2 WS7 Tier 3a: the first one of the day notifies
+            # the operator. The streamed answer is unchanged.
+            await _notify_daily_quota_exhausted_best_effort()
             logger.warning(f"SSE stream daily limit [{raw_id}]: {exc}")
             err_payload = json.dumps({
                 "type": "error",
@@ -1031,6 +1038,22 @@ async def get_dashboard_runs(
     except Exception as exc:
         return _dashboard_error(exc)
     return res.data
+
+
+async def _notify_daily_quota_exhausted_best_effort() -> None:
+    """Tier 3 notice for a daily-limit 429, best effort and bounded.
+
+    Called by the chat routes when they answer DAILY_LIMIT_EXCEEDED.
+    The notice itself is deduped to once per UTC day inside
+    services.operator_alerts. A failure here must never change the
+    answer the user gets, so every error is logged and swallowed,
+    and the call is capped at 5 seconds.
+    """
+    try:
+        from services.operator_alerts import notify_daily_quota_exhausted
+        await asyncio.wait_for(notify_daily_quota_exhausted(), timeout=5)
+    except Exception as exc:
+        logger.warning(f"Daily quota operator notice failed: {exc}")
 
 
 def _handle_exception(exc: Exception, session_id: str) -> JSONResponse:
