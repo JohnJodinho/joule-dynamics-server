@@ -1,8 +1,11 @@
 """Background worker: sends periodic digest emails for digest-type subscriptions.
 
-The scheduler calls this every hour. A digest is sent only when the current
-UTC hour matches the subscriber chosen digest_hour (decision 11), and only
-when the daily or weekly frequency is due.
+The scheduler calls this every hour. A digest is sent when its chosen
+hour has come round since it was last sent (Phase 2 WS2 2.3, decision
+Q5: a missed digest sends at the next run, not a day late). A digest
+that has never been sent waits for its first chosen hour; after that,
+any run after the hour counts, so a skipped run at the due hour is
+caught up by the next run that fires.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -11,6 +14,7 @@ from config import SUPABASE_SERVICE_ROLE_KEY, SUPABASE_URL
 from services.email_service import build_criteria_summary, send_alert_email
 from services.observability import setup_logger
 from services.supabase_service import execute_tool_rpc
+from services.worker_heartbeat import log_heartbeat, new_run_id
 from workers.alert_evaluator import unwrap_rpc_result
 
 logger = setup_logger(__name__)
@@ -78,8 +82,17 @@ async def _compile_market_digest(market: str) -> str:
 
 
 async def send_pending_digests(now: datetime | None = None) -> dict:
-    """Send digests whose chosen hour is the current UTC hour and that are due."""
+    """Send digests whose chosen hour has come round since the last send.
+
+    Returns the run counts, including "failed": digests that could not
+    be sent (no chosen hour, a mail failure, or a per-subscription
+    error). A failed fetch returns {"status": "error"} with zero
+    counts (item 2.1). A heartbeat row is written at start and at
+    completion, sharing one run id (item 2.2).
+    """
     now = now or datetime.now(timezone.utc)
+    run_id = new_run_id()
+    log_heartbeat("digest", run_id, "start", "started")
     client = _get_service_client()
     try:
         result = (
@@ -92,11 +105,14 @@ async def send_pending_digests(now: datetime | None = None) -> dict:
         )
     except Exception as exc:
         logger.error(f"[digest] failed to fetch digest subs: {exc}")
-        return {"status": "error", "message": str(exc)}
+        log_heartbeat("digest", run_id, "complete", "error", error=str(exc))
+        return {"status": "error", "message": str(exc),
+                "checked": 0, "sent": 0, "failed": 0}
 
     subs = result.data or []
     sent_count = 0
     checked_count = 0
+    failed_count = 0
 
     for sub in subs:
         checked_count += 1
@@ -105,8 +121,9 @@ async def send_pending_digests(now: datetime | None = None) -> dict:
             logger.error(
                 f"[digest] subscription {sub['id']} has no chosen digest_hour; skipping"
             )
+            failed_count += 1
             continue
-        if int(digest_hour) != now.hour:
+        if not _is_send_window(sub, now):
             continue
 
         criteria = sub["criteria"] or {}
@@ -114,11 +131,19 @@ async def send_pending_digests(now: datetime | None = None) -> dict:
         if not _is_due(sub.get("last_fired_at"), frequency, now=now):
             continue
 
-        market = criteria.get("market", "All Markets")
-        digest_body = await _compile_market_digest(market)
-        summary = build_criteria_summary("digest", criteria)
+        try:
+            market = criteria.get("market", "All Markets")
+            digest_body = await _compile_market_digest(market)
+            summary = build_criteria_summary("digest", criteria)
 
-        sent = await send_alert_email(sub["email"], summary, digest_body, sub["unsubscribe_token"])
+            sent = await send_alert_email(sub["email"], summary, digest_body, sub["unsubscribe_token"])
+        except Exception as exc:
+            logger.error(
+                f"[digest] digest failed for subscription {sub['id']}: {exc}; "
+                "last_fired_at left unchanged so the next run retries"
+            )
+            failed_count += 1
+            continue
         now_iso = now.isoformat()
         if not sent:
             logger.error(
@@ -128,6 +153,7 @@ async def send_pending_digests(now: datetime | None = None) -> dict:
             client.table("alert_subscriptions").update({
                 "last_checked_at": now_iso,
             }).eq("id", sub["id"]).execute()
+            failed_count += 1
             continue
 
         client.table("alert_subscriptions").update({
@@ -138,8 +164,35 @@ async def send_pending_digests(now: datetime | None = None) -> dict:
         sent_count += 1
         logger.info(f"[digest] sent digest for sub {sub['id']}")
 
-    logger.info(f"[digest] run complete: checked={checked_count} sent={sent_count}")
-    return {"status": "success", "checked": checked_count, "sent": sent_count}
+    logger.info(
+        f"[digest] run complete: checked={checked_count} sent={sent_count} "
+        f"failed={failed_count}"
+    )
+    log_heartbeat(
+        "digest", run_id, "complete", "success",
+        checked=checked_count, sent=sent_count, failed=failed_count)
+    return {"status": "success", "checked": checked_count,
+            "sent": sent_count, "failed": failed_count}
+
+
+def _is_send_window(sub: dict, now: datetime) -> bool:
+    """True when the digest hour has come round since the last send.
+
+    A digest that has never been sent waits for its first chosen hour,
+    so a new subscription is not sent early. After that, the send
+    window opens at the chosen hour and stays open until the digest
+    is sent, so a run skipped at the due hour is caught up by the
+    next run (Q5), instead of waiting for the same hour tomorrow.
+    """
+    digest_hour = int(sub["digest_hour"])
+    last_fired_at = sub.get("last_fired_at")
+    if not last_fired_at:
+        return now.hour == digest_hour
+    fired_dt = datetime.fromisoformat(last_fired_at.replace("Z", "+00:00"))
+    occurrence = now.replace(hour=digest_hour, minute=0, second=0, microsecond=0)
+    if occurrence > now:
+        occurrence -= timedelta(days=1)
+    return occurrence > fired_dt
 
 
 def _is_due(last_fired_at: str | None, frequency: str, now: datetime | None = None) -> bool:
