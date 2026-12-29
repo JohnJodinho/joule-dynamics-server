@@ -24,6 +24,27 @@ GROQ_FALLBACK_SYNTHESIS_MODEL = os.environ.get(
     "GROQ_FALLBACK_SYNTHESIS_MODEL", "qwen/qwen3.8-27b"
 )
 
+
+def _parse_int_env(name: str, default: int) -> int:
+    """Reads an int env var, falling back to the default when missing
+    or not an integer, clamped to a minimum of 1."""
+    try:
+        value = int(os.environ.get(name, "") or default)
+    except (TypeError, ValueError):
+        return default
+    return max(1, value)
+
+
+# Phase 2 WS4 (C1, C2, C3): the per-turn call budget for the main model
+# and the fallback models, plus the retry count. Raising the tier means
+# setting GROQ_MAX_MAIN_MODEL_CALLS_PER_TURN higher in Render only.
+# No code change, no redeploy beyond the config change.
+GROQ_MAX_MAIN_MODEL_CALLS_PER_TURN = _parse_int_env(
+    "GROQ_MAX_MAIN_MODEL_CALLS_PER_TURN", 3)
+GROQ_MAX_FALLBACK_CALLS_PER_TURN = _parse_int_env(
+    "GROQ_MAX_FALLBACK_CALLS_PER_TURN", 3)
+GROQ_MAX_RETRIES_PER_CALL = _parse_int_env("GROQ_MAX_RETRIES_PER_CALL", 3)
+
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
 EMBEDDING_MODEL_API_KEY = os.environ.get(

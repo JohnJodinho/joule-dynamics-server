@@ -4,6 +4,8 @@ import json
 from services.groq_client import (
     GROQ_ROUTE_MODEL,
     GROQ_SYNTHESIS_MODEL,
+    BudgetExhausted,
+    MainModelBudget,
     groq_call,
 )
 from services.observability import setup_logger
@@ -41,9 +43,32 @@ def _extract_suggested_actions_from_response(res: object) -> list[str]:
     return [str(a).strip() for a in actions if str(a).strip()][:4]
 
 
-async def resolve_suggested_actions(user_query: str, assistant_reply: str) -> list[str]:
-    """Turn 3: Resolve dynamic follow-up action suggestions using forced tool choice."""
+def _log_cap_hit(budget: MainModelBudget, phase: str, model: str) -> None:
+    """One [agent_loop] cap_hit row for a cap hit in this phase, at
+    most one per phase per turn (the budget tracks which phases
+    already logged)."""
+    details = budget.note_cap_hit(phase, model)
+    if details is not None:
+        logger.info("[agent_loop] cap_hit", extra={"details": details})
+
+
+async def resolve_suggested_actions(
+    user_query: str,
+    assistant_reply: str,
+    budget: MainModelBudget | None = None,
+) -> list[str]:
+    """Turn 3: Resolve dynamic follow-up action suggestions using forced tool choice.
+
+    Phase 2 WS4, case 4: the resolver is the last spender and only
+    spends what is left over. When both budget counters are empty it
+    makes no call at all and returns no actions, silently.
+    """
     if not assistant_reply or len(assistant_reply.strip()) < 10:
+        return []
+
+    if budget is not None and budget.main_remaining <= 0 \
+            and budget.fallback_remaining <= 0:
+        _log_cap_hit(budget, "resolver", GROQ_SYNTHESIS_MODEL)
         return []
 
     messages = [
@@ -63,10 +88,18 @@ async def resolve_suggested_actions(user_query: str, assistant_reply: str) -> li
                 temperature=0.0,
                 seed=42,
                 top_p=1.0,
+                budget=budget,
             )
             actions = _extract_suggested_actions_from_response(res)
             if actions:
                 return actions
+        except BudgetExhausted:
+            # The counter for this model is gone: move to the next
+            # model in the chain without further delay. The resolver
+            # is cosmetic, so when no model is left it returns no
+            # actions and tells the user nothing (case 4).
+            _log_cap_hit(budget, "resolver", model)
+            continue
         except Exception as exc:
             logger.warning(f"[resolve_actions] error on {model}: {exc}")
 
@@ -89,11 +122,16 @@ def extract_invoked_actions(tool_results: list) -> list[str]:
     return []
 
 
-async def resolve_actions_safely(user_query: str, reply_text: str, tool_results: list) -> list[str]:
+async def resolve_actions_safely(
+    user_query: str,
+    reply_text: str,
+    tool_results: list,
+    budget: MainModelBudget | None = None,
+) -> list[str]:
     """Resolve action suggestions without redundant LLM calls."""
     invoked = extract_invoked_actions(tool_results)
     if invoked:
         return invoked
     if is_terminal_intent(user_query):
         return []
-    return await resolve_suggested_actions(user_query, reply_text)
+    return await resolve_suggested_actions(user_query, reply_text, budget)

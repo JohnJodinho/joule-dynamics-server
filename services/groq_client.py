@@ -3,6 +3,7 @@ Groq SDK singleton, model constants, and retry-aware API wrapper.
 """
 
 import asyncio
+import re
 import time
 import json
 from typing import Any
@@ -15,14 +16,134 @@ from config import (
     GROQ_FALLBACK_ROUTE_MODEL,
     GROQ_SYNTHESIS_MODEL,
     GROQ_FALLBACK_SYNTHESIS_MODEL,
+    GROQ_MAX_MAIN_MODEL_CALLS_PER_TURN,
+    GROQ_MAX_FALLBACK_CALLS_PER_TURN,
+    GROQ_MAX_RETRIES_PER_CALL,
 )
 
 logger = setup_logger(__name__)
+
+# Phase 2 WS4 (C1): the per-turn call budget. One object is created
+# per turn and discarded at the end of it, so concurrent turns each get
+# their own budget and the cap never leaks across turns. The budget
+# counts attempts, not logical calls: every HTTP request to the main
+# model is one unit (a first try, each retry, the action resolver's
+# fallback to the main model). Fallback-model calls count against the
+# fallback counter the same way, so a dead main model cannot burn the
+# fallback daily quota without bound.
+
+
+class BudgetExhausted(Exception):
+    """Raised when a per-turn budget counter is empty. Callers tell
+    this apart from a rate limit: a budget hit degrades the turn with
+    a named reply, a rate limit moves to the fallback model."""
+
+
+class MainModelBudget:
+    """Per-turn budget for main-model and fallback-model attempts."""
+
+    def __init__(
+        self,
+        main_cap: int | None = None,
+        fallback_cap: int | None = None,
+        max_retries: int | None = None,
+        turn_deadline: float | None = None,
+    ):
+        self.main_cap = main_cap or GROQ_MAX_MAIN_MODEL_CALLS_PER_TURN
+        self.fallback_cap = (
+            fallback_cap or GROQ_MAX_FALLBACK_CALLS_PER_TURN)
+        self.max_retries = max_retries or GROQ_MAX_RETRIES_PER_CALL
+        # turn_deadline is a time.monotonic() value: the end of the
+        # 30 second route budget for this turn. groq_call never starts
+        # a retry that cannot finish before it.
+        self.turn_deadline = turn_deadline
+        self.main_remaining = self.main_cap
+        self.fallback_remaining = self.fallback_cap
+        self.spent_main = 0
+        self.spent_fallback = 0
+        # Cap-hit state for the turn, read by the agent loop after the
+        # loop ends: whether any cap fired, whether a retrieval round
+        # was skipped because of the cap, and the degraded reply state.
+        self.cap_hit = False
+        self.rounds_skipped = False
+        self.degraded = False
+        self.notice = ""
+        self._cap_hit_phases: set[str] = set()
+
+    @property
+    def remaining(self) -> int:
+        """Main-model attempts left this turn."""
+        return self.main_remaining
+
+    @property
+    def spent(self) -> dict:
+        """Attempts spent so far, for the cap_hit log row."""
+        return {"main": self.spent_main, "fallback": self.spent_fallback}
+
+    def remaining_for(self, model: str) -> int:
+        """Attempts left for one model: the main counter for the main
+        model, the fallback counter for every other model."""
+        if model == GROQ_SYNTHESIS_MODEL:
+            return self.main_remaining
+        return self.fallback_remaining
+
+    def cap_for(self, model: str) -> int:
+        """The configured cap for one model, for the cap_hit row."""
+        if model == GROQ_SYNTHESIS_MODEL:
+            return self.main_cap
+        return self.fallback_cap
+
+    def acquire(self, model: str) -> None:
+        """Spends one attempt for a model, before the request is sent,
+        so a call that times out or fails still counts. Raises
+        BudgetExhausted without calling or sleeping when the counter
+        for that model is empty."""
+        if model == GROQ_SYNTHESIS_MODEL:
+            if self.main_remaining <= 0:
+                raise BudgetExhausted(
+                    "Main-model call budget exhausted for this turn "
+                    f"(cap {self.main_cap})")
+            self.main_remaining -= 1
+            self.spent_main += 1
+            return
+        if self.fallback_remaining <= 0:
+            raise BudgetExhausted(
+                "Fallback-model call budget exhausted for this turn "
+                f"(cap {self.fallback_cap})")
+        self.fallback_remaining -= 1
+        self.spent_fallback += 1
+
+    def note_cap_hit(self, phase: str, model: str) -> dict | None:
+        """Records a cap hit in one phase (retrieval, synthesis,
+        resolver). Returns the details for the [agent_loop] cap_hit
+        log row on the first hit in that phase, None after, so a turn
+        logs at most one row per phase."""
+        self.cap_hit = True
+        if phase in self._cap_hit_phases:
+            return None
+        self._cap_hit_phases.add(phase)
+        from services.observability import get_request_id, get_session_id
+
+        return {
+            "cap": self.cap_for(model),
+            "spent": self.spent,
+            "model": model,
+            "phase": phase,
+            "request_id": get_request_id(),
+            "session_id": get_session_id(),
+        }
+
 
 # BE-02: every Groq call is capped at 30 seconds. A timeout is not
 # retried: the caller answers it with a 504, so a hung upstream cannot
 # hold a worker past 35 seconds.
 GROQ_CALL_TIMEOUT_SECONDS = 30
+
+# Phase 2 WS4: a typical Groq call takes a few seconds. A retry is
+# never started when the sleep plus a call of this length would run
+# past the turn deadline. This is a conservative estimate, not a
+# measured median; the deadline check only needs an order of magnitude.
+_TYPICAL_CALL_SECONDS = 5.0
 
 groq_client = Groq(api_key=GROQ_API_KEY)
 
@@ -139,6 +260,58 @@ def is_retryable_error(exc: Exception) -> bool:
     return status is None
 
 
+_RETRY_AFTER_PATTERNS = (
+    # Groq names the wait in the 429 message: "Please try again in 6s"
+    # for RPM, "Please try again in 0.9s" for TPM in the Stage 3b window.
+    re.compile(r"try again in\s+([0-9]+(?:\.[0-9]+)?)\s*s", re.IGNORECASE),
+    re.compile(r"retry[ -]after[:\s]+([0-9]+(?:\.[0-9]+)?)\s*s?", re.IGNORECASE),
+)
+
+
+def _retry_after_seconds(exc: Exception) -> float | None:
+    """The wait Groq names for a 429, in seconds, from the retry-after
+    response header or the error message. None when Groq names none,
+    so the caller falls back to exponential backoff."""
+    headers = _headers_from_error(exc)
+    if headers:
+        lowered = {str(k).lower(): v for k, v in dict(headers).items()}
+        raw = lowered.get("retry-after")
+        if raw is not None:
+            try:
+                return float(raw)
+            except (TypeError, ValueError):
+                pass
+    body = getattr(exc, "body", {}) or {}
+    texts = [str(exc)]
+    if isinstance(body, dict):
+        message = body.get("error", {}).get("message", "") or ""
+        if message:
+            texts.append(str(message))
+    for text in texts:
+        for pattern in _RETRY_AFTER_PATTERNS:
+            match = pattern.search(text)
+            if match:
+                try:
+                    return float(match.group(1))
+                except (TypeError, ValueError):
+                    continue
+    return None
+
+
+def _retry_delay(exc: Exception, attempt: int, base_delay: float) -> float:
+    """The wait before the next attempt. On a 429, the wait Groq names
+    in the error message wins over the fixed exponential backoff;
+    every other retryable error keeps the deterministic backoff."""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status == 429:
+        named = _retry_after_seconds(exc)
+        if named is not None:
+            return named
+    # BE-06: fixed exponential backoff, no random jitter, so retries
+    # are deterministic on the measured path.
+    return base_delay * (2 ** attempt)
+
+
 async def groq_call(
     *,
     model: str,
@@ -147,11 +320,12 @@ async def groq_call(
     tool_choice: str = "none",
     max_tokens: int = 1000,
     temperature: float = 0.2,
-    max_retries: int = 3,
+    max_retries: int | None = None,
     base_delay: float = 1.0,
     response_format: dict = None,
     seed: int | None = None,
     top_p: float | None = None,
+    budget: "MainModelBudget | None" = None,
 ):
     """
     Async Groq completion call with deterministic exponential backoff.
@@ -164,10 +338,36 @@ async def groq_call(
     seed 42 and top_p 0.9), so the same question returns the same tool
     calls. Retries use a fixed exponential backoff with no random
     jitter, so the measured path has no jitter to account for.
+
+    Phase 2 WS4: max_retries defaults to GROQ_MAX_RETRIES_PER_CALL.
+    When a budget is passed, attempts_allowed is min(max_retries,
+    budget.remaining) for that model, the budget is decremented before
+    each attempt is sent, and a BudgetExhausted is raised without
+    calling or sleeping when the counter for the model is empty. On a
+    429 the retry honours the wait Groq names instead of the fixed
+    backoff, and no retry is started when the sleep plus a typical
+    call would run past the turn deadline on the budget.
     """
+    if max_retries is None:
+        max_retries = GROQ_MAX_RETRIES_PER_CALL
     last_exc = None
 
-    for attempt in range(max_retries):
+    if budget is not None:
+        attempts_allowed = min(max_retries, budget.remaining_for(model))
+        if attempts_allowed <= 0:
+            raise BudgetExhausted(
+                f"groq_call: budget exhausted for model={model} "
+                f"(cap {budget.cap_for(model)})")
+        budget_limited = attempts_allowed < max_retries
+    else:
+        attempts_allowed = max_retries
+        budget_limited = False
+
+    for attempt in range(attempts_allowed):
+        if budget is not None:
+            # Decrement before sending, so a timed-out or failed call
+            # still counts. Raises BudgetExhausted when empty.
+            budget.acquire(model)
         try:
             kwargs = dict(
                 model=model,
@@ -235,17 +435,24 @@ async def groq_call(
             if is_structural_error(exc):
                 raise
             if is_retryable_error(exc):
-                # BE-06: fixed exponential backoff, no random jitter,
-                # so retries are deterministic on the measured path.
-                delay = base_delay * (2 ** attempt)
+                if attempt + 1 >= attempts_allowed:
+                    break
+                delay = _retry_delay(exc, attempt, base_delay)
+                if budget is not None and budget.turn_deadline is not None:
+                    if (time.monotonic() + delay + _TYPICAL_CALL_SECONDS
+                            > budget.turn_deadline):
+                        # A retry that cannot finish inside the turn
+                        # budget is never started; the caller moves on
+                        # to the fallback model instead.
+                        break
                 logger.warning(
-                    f"[groq_call] {model} attempt {attempt + 1}/{max_retries} "
+                    f"[groq_call] {model} attempt {attempt + 1}/{attempts_allowed} "
                     f"retrying in {delay:.1f}s. Error: {exc}",
                     extra={"details": {
                         "model": model,
                         "status": "retry",
                         "attempt": attempt + 1,
-                        "max_retries": max_retries,
+                        "max_retries": attempts_allowed,
                         **_ratelimit_remaining(
                             _headers_from_error(exc)),
                     }},
@@ -254,8 +461,18 @@ async def groq_call(
             else:
                 raise
 
+    if budget_limited and budget is not None \
+            and budget.remaining_for(model) <= 0:
+        # The attempts ran out because the budget did, not because the
+        # retry count did: say so, so the caller can tell a budget hit
+        # apart from a rate limit and move to the fallback model.
+        raise BudgetExhausted(
+            f"groq_call: budget exhausted for model={model} "
+            f"(cap {budget.cap_for(model)})"
+        ) from last_exc
+
     raise RuntimeError(
-        f"groq_call: all {max_retries} retries exhausted for model={model}"
+        f"groq_call: all {attempts_allowed} retries exhausted for model={model}"
     ) from last_exc
 
 

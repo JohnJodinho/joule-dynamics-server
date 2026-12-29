@@ -15,6 +15,8 @@ from services.groq_client import (
     GROQ_FALLBACK_SYNTHESIS_MODEL,
     GROQ_ROUTE_MODEL,
     GROQ_SYNTHESIS_MODEL,
+    BudgetExhausted,
+    MainModelBudget,
     extract_failed_generation,
     groq_call,
     groq_client as _gc,
@@ -53,6 +55,46 @@ from services.tools import (
 logger = setup_logger(__name__)
 
 MAX_TOOL_ROUNDS = 3
+
+# Phase 2 WS4: the route budget the turn deadline is measured against.
+# Mirrors _CHAT_TIMEOUT_SECONDS in routes/v1/real_estate.py (30 s).
+# The budget object carries this deadline so groq_call never starts a
+# retry that cannot finish inside the turn.
+_ROUTE_BUDGET_SECONDS = 30
+
+
+def _case2_notice(cap: int) -> str:
+    """Case 2 wording (findings section E): the cap stopped retrieval
+    rounds, but data was already gathered and synthesis answered. The
+    number comes from the configured cap at runtime."""
+    return (
+        "I answered from the data I had already retrieved. This turn "
+        f"reached its limit of {cap} calls to the main model, so I did "
+        "not run further checks. Ask a narrower question if you need "
+        "more detail."
+    )
+
+
+def _case3_reply(cap: int) -> str:
+    """Case 3 wording (findings section E): the cap fired before any
+    data was retrieved, so synthesis cannot produce an answer. The
+    number comes from the configured cap at runtime."""
+    return (
+        "I could not answer this question because the turn reached its "
+        f"limit of {cap} calls to the main model before any data was "
+        "retrieved. Please try again in a moment, or ask a narrower "
+        "question."
+    )
+
+
+def _log_cap_hit(budget: MainModelBudget, phase: str, model: str) -> None:
+    """One [agent_loop] cap_hit row for a cap hit in this phase, at
+    most one per phase per turn (the budget tracks which phases
+    already logged). Details: cap, spent, model, phase, request_id,
+    session_id."""
+    details = budget.note_cap_hit(phase, model)
+    if details is not None:
+        logger.info("[agent_loop] cap_hit", extra={"details": details})
 
 # BE-06: recovered tool calls get a counter id, not a time based one,
 # so the id is stable for the same turn instead of depending on the
@@ -146,9 +188,17 @@ async def _recover_failed_generation(exc: Exception, messages: list[dict], tool_
     return True
 
 
-async def _call_retrieval_model(messages: list[dict], active_tools: list, round_num: int, tool_results: list) -> object | None:
-    """Invoke synthesis models with fallback to obtain tool calls or final answer."""
-    for model in [GROQ_SYNTHESIS_MODEL, GROQ_FALLBACK_SYNTHESIS_MODEL]:
+async def _call_retrieval_model(messages: list[dict], active_tools: list, round_num: int, tool_results: list, budget: MainModelBudget | None = None) -> object | None:
+    """Invoke synthesis models with fallback to obtain tool calls or final answer.
+
+    Phase 2 WS4: every attempt spends from the turn budget. When the
+    main model raises BudgetExhausted the loop moves to the fallback
+    model without further delay; when every model raises it, the
+    exception propagates so the agent loop stops starting rounds and
+    goes to synthesis."""
+    budget_exhausted_models = 0
+    retrieval_models = [GROQ_SYNTHESIS_MODEL, GROQ_FALLBACK_SYNTHESIS_MODEL]
+    for model in retrieval_models:
         try:
             res = await groq_call(
                 model=model,
@@ -159,13 +209,22 @@ async def _call_retrieval_model(messages: list[dict], active_tools: list, round_
                 temperature=0.2,
                 seed=42,
                 top_p=0.9,
+                budget=budget,
             )
             return res.choices[0].message
+        except BudgetExhausted:
+            if budget is not None:
+                _log_cap_hit(budget, "retrieval", model)
+            budget_exhausted_models += 1
+            continue
         except Exception as exc:
             recovered = await _recover_failed_generation(exc, messages, tool_results)
             if recovered:
                 return None
             logger.warning(f"[agent_loop] {model} error round={round_num}: {exc}")
+    if budget_exhausted_models == len(retrieval_models):
+        raise BudgetExhausted(
+            "Retrieval budget exhausted for this turn")
     return None
 
 
@@ -270,7 +329,17 @@ def _extract_early_prose(msg: object, round_num: int) -> str | None:
     return strip_internal_model_markers(content)
 
 
-async def _synthesize_markdown(messages: list[dict], directive: dict | None = None, tool_results: list | None = None) -> str:
+def _synthesis_failure_text(directive: dict | None) -> str:
+    """The named synthesis failure reply, kept when every synthesis
+    model fails (findings section E). It names the step that failed."""
+    kind = "action confirmation" if directive is _ACTION_DIRECTIVE else "market analysis"
+    return (
+        f"I could not complete the {kind} answer because the synthesis step failed "
+        "after trying the available models. Please try rephrasing your question."
+    )
+
+
+async def _synthesize_markdown(messages: list[dict], directive: dict | None = None, tool_results: list | None = None, budget: MainModelBudget | None = None) -> str:
     """Turn 2: Synthesize retrieved data into natural language Markdown with tools disabled.
 
     On a structural 400 (BE-01), the failed generation is recovered the same
@@ -278,6 +347,11 @@ async def _synthesize_markdown(messages: list[dict], directive: dict | None = No
     the recovered tool result in context. At most one recovery retry happens
     per synthesis call. If every model still fails, the reply is a short
     error naming the answer type that failed, not a generic fallback.
+
+    Phase 2 WS4: every attempt spends from the turn budget. When the
+    main model raises BudgetExhausted the chain moves to the fallback
+    models; when every model raises it, the named failure reply is
+    returned, as for any other synthesis failure.
     """
     if tool_results is None:
         tool_results = []
@@ -294,11 +368,16 @@ async def _synthesize_markdown(messages: list[dict], directive: dict | None = No
                 temperature=0.2,
                 seed=42,
                 top_p=0.9,
+                budget=budget,
             )
             raw = res.choices[0].message.content or ""
             cleaned = strip_internal_model_markers(raw)
             if cleaned:
                 return cleaned
+        except BudgetExhausted:
+            if budget is not None:
+                _log_cap_hit(budget, "synthesis", model)
+            continue
         except Exception as exc:
             logger.warning(f"[agent_loop] synthesis failed on {model}: {exc}")
             if not recovery_tried:
@@ -316,18 +395,18 @@ async def _synthesize_markdown(messages: list[dict], directive: dict | None = No
                             temperature=0.2,
                             seed=42,
                             top_p=0.9,
+                            budget=budget,
                         )
                         raw = res.choices[0].message.content or ""
                         cleaned = strip_internal_model_markers(raw)
                         if cleaned:
                             return cleaned
+                    except BudgetExhausted:
+                        if budget is not None:
+                            _log_cap_hit(budget, "synthesis", model)
                     except Exception as retry_exc:
                         logger.warning(f"[agent_loop] synthesis retry failed on {model}: {retry_exc}")
-    kind = "action confirmation" if directive is _ACTION_DIRECTIVE else "market analysis"
-    return (
-        f"I could not complete the {kind} answer because the synthesis step failed "
-        "after trying the available models. Please try rephrasing your question."
-    )
+    return _synthesis_failure_text(directive)
 
 
 async def run_agent_loop(
@@ -336,13 +415,41 @@ async def run_agent_loop(
     tool_results: list,
     user_query: str = "",
     suggested_actions_out: list | None = None,
+    budget: MainModelBudget | None = None,
+    has_context_data: bool = False,
 ) -> str | None:
-    """3-Turn Agentic State Machine (Non-streaming)."""
+    """3-Turn Agentic State Machine (Non-streaming).
+
+    Phase 2 WS4: the loop is budget-limited, not just round-limited.
+    MAX_TOOL_ROUNDS stays 3, but no new retrieval round starts when
+    the main budget holds 1 attempt or fewer, keeping the last
+    budgeted attempt for synthesis (recommended split at cap 3: 1
+    retrieval round, 1 synthesis call, 1 spare attempt). The cap-hit
+    cases from findings section E apply at the end: case 3 when the
+    cap fired before any data was retrieved, case 2 when rounds were
+    skipped but data was gathered, case 1 when the cap fired elsewhere
+    and the answer is complete, case 4 in the resolver. The turn
+    always answers HTTP 200 on a cap hit.
+    """
     for round_num in range(1, MAX_TOOL_ROUNDS + 1):
         if not active_tools:
             break
 
-        msg = await _call_retrieval_model(messages, active_tools, round_num, tool_results)
+        if budget is not None and budget.main_remaining <= 1:
+            # Reserve-for-synthesis rule: stop starting new retrieval
+            # rounds, keeping the last budgeted attempt for synthesis.
+            budget.rounds_skipped = True
+            _log_cap_hit(budget, "retrieval", GROQ_SYNTHESIS_MODEL)
+            break
+
+        try:
+            msg = await _call_retrieval_model(
+                messages, active_tools, round_num, tool_results,
+                budget=budget)
+        except BudgetExhausted:
+            budget.rounds_skipped = True
+            _log_cap_hit(budget, "retrieval", GROQ_SYNTHESIS_MODEL)
+            break
         if msg is None:
             continue
 
@@ -351,7 +458,7 @@ async def run_agent_loop(
             early_prose = _extract_early_prose(msg, round_num)
             if early_prose:
                 if suggested_actions_out is not None:
-                    suggested_actions_out.extend(await resolve_actions_safely(user_query, early_prose, tool_results))
+                    suggested_actions_out.extend(await resolve_actions_safely(user_query, early_prose, tool_results, budget))
                 return early_prose
             break
 
@@ -361,18 +468,50 @@ async def run_agent_loop(
             break
 
     directive = _choose_directive(tool_results)
-    reply_text = await _synthesize_markdown(messages, directive, tool_results)
+    data_gathered = bool(tool_results) or has_context_data
+    if budget is not None and budget.cap_hit and not data_gathered:
+        # Case 3: the cap fired before any data was retrieved, so
+        # synthesis cannot produce an answer. Name the reason and do
+        # not spend the reserved attempt on an ungrounded answer.
+        reply_text = _case3_reply(budget.main_cap)
+        budget.degraded = True
+        budget.notice = reply_text
+        return reply_text
+
+    reply_text = await _synthesize_markdown(
+        messages, directive, tool_results, budget=budget)
+
+    if (budget is not None and budget.rounds_skipped and data_gathered
+            and reply_text != _synthesis_failure_text(directive)):
+        # Case 2: retrieval rounds were skipped, so the answer is
+        # partial. The notice rides on the reply and on the response.
+        notice = _case2_notice(budget.main_cap)
+        reply_text = f"{reply_text}\n\n{notice}"
+        budget.degraded = True
+        budget.notice = notice
 
     if suggested_actions_out is not None:
-        suggested_actions_out.extend(await resolve_actions_safely(user_query, reply_text, tool_results))
+        suggested_actions_out.extend(await resolve_actions_safely(user_query, reply_text, tool_results, budget))
 
     return reply_text
 
 
-async def _stream_synthesis(synth_messages: list[dict], loop: asyncio.AbstractEventLoop) -> AsyncIterator[dict]:
-    """Stream synthesized markdown tokens through universal token stripper."""
+async def _stream_synthesis(synth_messages: list[dict], loop: asyncio.AbstractEventLoop, budget: MainModelBudget | None = None) -> AsyncIterator[dict]:
+    """Stream synthesized markdown tokens through universal token stripper.
+
+    Phase 2 WS4 (C2): the budget is checked before each of its 3
+    model attempts and spent before the call is sent, so a cap
+    enforced in groq_call also covers streaming synthesis. A model
+    whose counter is empty is skipped for the next model at once.
+    """
     synthesis_succeeded = False
     for model in [GROQ_SYNTHESIS_MODEL, GROQ_FALLBACK_SYNTHESIS_MODEL, GROQ_FALLBACK_ROUTE_MODEL]:
+        if budget is not None:
+            try:
+                budget.acquire(model)
+            except BudgetExhausted:
+                _log_cap_hit(budget, "synthesis", model)
+                continue
         try:
             stream = await loop.run_in_executor(
                 None,
@@ -415,17 +554,33 @@ async def _stream_synthesis_and_complete(
     suggested_actions_out: list | None,
     loop: asyncio.AbstractEventLoop,
     sources: list | None = None,
+    budget: MainModelBudget | None = None,
+    has_context_data: bool = False,
 ) -> AsyncIterator[dict]:
     """Stream final synthesis tokens and yield completion event with resolved actions."""
     full_reply_text = ""
     directive = _choose_directive(tool_results)
     synth_messages = list(messages) + [directive]
-    async for event in _stream_synthesis(synth_messages, loop):
+    async for event in _stream_synthesis(synth_messages, loop, budget=budget):
         if event["type"] == "token":
             full_reply_text += event["token"]
         yield event
 
-    suggested_actions = await resolve_actions_safely(user_query, full_reply_text, tool_results)
+    data_gathered = bool(tool_results) or has_context_data
+    if (budget is not None and budget.rounds_skipped and data_gathered
+            and full_reply_text.strip()
+            and full_reply_text != _REPLY_FALLBACK):
+        # Case 2, streaming: retrieval rounds were skipped, so the
+        # answer is partial. The notice streams as a final token so
+        # the streamed reply carries it like the non-streaming one.
+        notice = _case2_notice(budget.main_cap)
+        token = f"\n\n{notice}"
+        full_reply_text += token
+        yield {"type": "token", "token": token}
+        budget.degraded = True
+        budget.notice = notice
+
+    suggested_actions = await resolve_actions_safely(user_query, full_reply_text, tool_results, budget)
     if suggested_actions_out is not None:
         suggested_actions_out.extend(suggested_actions)
 
@@ -434,6 +589,8 @@ async def _stream_synthesis_and_complete(
         "tools_called": tool_results,
         "suggested_actions": suggested_actions,
         "sources": sources or [],
+        "cap_hit": bool(budget.cap_hit) if budget is not None else False,
+        "degraded": bool(budget.degraded) if budget is not None else False,
     }
 
 
@@ -444,15 +601,35 @@ async def run_agent_loop_streaming(
     user_query: str = "",
     suggested_actions_out: list | None = None,
     sources: list | None = None,
+    budget: MainModelBudget | None = None,
+    has_context_data: bool = False,
 ) -> AsyncIterator[dict]:
-    """3-Turn Agentic State Machine (Streaming SSE)."""
+    """3-Turn Agentic State Machine (Streaming SSE).
+
+    Phase 2 WS4: the same budget limits as the non-streaming loop.
+    The done event carries cap_hit and degraded, and the case 2 and
+    case 3 wordings stream as tokens like any other reply text.
+    """
     loop = asyncio.get_event_loop()
 
     for round_num in range(1, MAX_TOOL_ROUNDS + 1):
         if not active_tools:
             break
 
-        msg = await _call_retrieval_model(messages, active_tools, round_num, tool_results)
+        if budget is not None and budget.main_remaining <= 1:
+            # Reserve-for-synthesis rule, as in run_agent_loop.
+            budget.rounds_skipped = True
+            _log_cap_hit(budget, "retrieval", GROQ_SYNTHESIS_MODEL)
+            break
+
+        try:
+            msg = await _call_retrieval_model(
+                messages, active_tools, round_num, tool_results,
+                budget=budget)
+        except BudgetExhausted:
+            budget.rounds_skipped = True
+            _log_cap_hit(budget, "retrieval", GROQ_SYNTHESIS_MODEL)
+            break
         if msg is None:
             continue
 
@@ -461,7 +638,7 @@ async def run_agent_loop_streaming(
             early_prose = _extract_early_prose(msg, round_num)
             if early_prose:
                 yield {"type": "token", "token": early_prose}
-                actions = await resolve_actions_safely(user_query, early_prose, tool_results)
+                actions = await resolve_actions_safely(user_query, early_prose, tool_results, budget)
                 if suggested_actions_out is not None:
                     suggested_actions_out.extend(actions)
                 yield {
@@ -469,6 +646,8 @@ async def run_agent_loop_streaming(
                     "tools_called": tool_results,
                     "suggested_actions": actions,
                     "sources": sources or [],
+                    "cap_hit": bool(budget.cap_hit) if budget is not None else False,
+                    "degraded": bool(budget.degraded) if budget is not None else False,
                 }
                 return
             break
@@ -480,7 +659,25 @@ async def run_agent_loop_streaming(
         if _has_terminal_tool(tool_calls):
             break
 
-    async for event in _stream_synthesis_and_complete(messages, tool_results, user_query, suggested_actions_out, loop, sources=sources):
+    data_gathered = bool(tool_results) or has_context_data
+    if budget is not None and budget.cap_hit and not data_gathered:
+        # Case 3, streaming: the cap fired before any data was
+        # retrieved. Stream the named reply, then done.
+        reply_text = _case3_reply(budget.main_cap)
+        budget.degraded = True
+        budget.notice = reply_text
+        yield {"type": "token", "token": reply_text}
+        yield {
+            "type": "done",
+            "tools_called": tool_results,
+            "suggested_actions": [],
+            "sources": sources or [],
+            "cap_hit": True,
+            "degraded": True,
+        }
+        return
+
+    async for event in _stream_synthesis_and_complete(messages, tool_results, user_query, suggested_actions_out, loop, sources=sources, budget=budget, has_context_data=has_context_data):
         yield event
 
 
@@ -582,6 +779,10 @@ async def process_chat_message(
     # resets it before the session lookup so the liveness SELECT
     # counts; ensure here covers turns entered without the route.
     ensure_db_counter()
+    # Phase 2 WS4: one budget per turn, carrying the turn deadline
+    # (the route's 30 second budget, measured from here).
+    budget = MainModelBudget(
+        turn_deadline=time.monotonic() + _ROUTE_BUDGET_SECONDS)
     with propagate_attributes(session_id=session_id, tags=["real-estate-chat"]):
         get_client().update_current_span(input=user_query)
 
@@ -592,7 +793,7 @@ async def process_chat_message(
             reply = _FIXED_RESPONSES[classification]
             get_client().update_current_span(output=reply)
             _log_db_summary(classification)
-            return {"reply": reply, "path_used": classification, "tools_called": [], "suggested_actions": [], "sources": []}
+            return {"reply": reply, "path_used": classification, "tools_called": [], "suggested_actions": [], "sources": [], "degraded": False, "notice": "", "cap_hit": False}
 
         messages, sources = await _build_chat_messages(user_query, session_id, session_context, classification)
         active_tools = await asyncio.to_thread(
@@ -603,7 +804,8 @@ async def process_chat_message(
         tool_results: list[dict] = []
         suggested_actions_list: list[str] = []
         final_reply = await run_agent_loop(
-            messages, active_tools, tool_results, user_query=user_query, suggested_actions_out=suggested_actions_list
+            messages, active_tools, tool_results, user_query=user_query, suggested_actions_out=suggested_actions_list,
+            budget=budget, has_context_data=bool(sources),
         )
 
         if not final_reply or final_reply.strip().startswith('{"name":') or final_reply.strip().startswith("<function="):
@@ -626,6 +828,9 @@ async def process_chat_message(
             "tools_called": tool_results,
             "suggested_actions": all_actions,
             "sources": sources,
+            "degraded": budget.degraded,
+            "notice": budget.notice,
+            "cap_hit": budget.cap_hit,
         }
 
 
@@ -639,6 +844,9 @@ async def stream_chat_message(
     # Phase 2 workstream 3.1: the counter for this turn, as in
     # process_chat_message above.
     ensure_db_counter()
+    # Phase 2 WS4: one budget per turn, as in process_chat_message.
+    budget = MainModelBudget(
+        turn_deadline=time.monotonic() + _ROUTE_BUDGET_SECONDS)
     with propagate_attributes(session_id=session_id, tags=["real-estate-chat", "stream"]):
         recent_history = get_context_window(session_id, limit=4)
         classification, tool_categories = await classify_query(user_query, recent_history=recent_history)
@@ -647,7 +855,7 @@ async def stream_chat_message(
         if classification in _FIXED_RESPONSES:
             reply = _FIXED_RESPONSES[classification]
             yield {"type": "token", "token": reply}
-            yield {"type": "done", "tools_called": [], "suggested_actions": [], "path_used": classification, "sources": []}
+            yield {"type": "done", "tools_called": [], "suggested_actions": [], "path_used": classification, "sources": [], "cap_hit": False, "degraded": False}
             _log_db_summary(classification)
             return
 
@@ -660,7 +868,7 @@ async def stream_chat_message(
         tool_results: list[dict] = []
         full_reply_parts: list[str] = []
 
-        async for event in run_agent_loop_streaming(messages, active_tools, tool_results, user_query=user_query, sources=sources):
+        async for event in run_agent_loop_streaming(messages, active_tools, tool_results, user_query=user_query, sources=sources, budget=budget, has_context_data=bool(sources)):
             if event["type"] == "token":
                 full_reply_parts.append(event["token"])
             yield event

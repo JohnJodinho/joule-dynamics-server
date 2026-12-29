@@ -81,6 +81,10 @@ class ChatResponse(BaseModel):
     tools_called:     List[Dict[str, Any]] = []
     suggested_actions: List[str]           = []
     sources:          List[str]           = []
+    # Phase 2 WS4: machine-readable cap state. Both optional with
+    # neutral defaults, so existing clients are unaffected.
+    degraded:         bool = False
+    notice:           str = ""
 
 
 class ErrorDetail(BaseModel):
@@ -307,6 +311,8 @@ async def handle_real_estate_chat(payload: ChatRequest, request: Request):
             tools_called=result.get("tools_called", []),
             suggested_actions=result.get("suggested_actions", []),
             sources=result.get("sources", []),
+            degraded=result.get("degraded", False),
+            notice=result.get("notice", ""),
         )
 
     except asyncio.TimeoutError:
