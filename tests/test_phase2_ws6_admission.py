@@ -342,7 +342,7 @@ def test_1_second_concurrent_turn_returns_429_immediately(monkeypatch):
         retry_after = excinfo.value.retry_after_seconds
         assert 1 <= retry_after <= 30
         assert excinfo.value.args[0] == (
-            "Another chat turn is already running. Please try again in "
+            "At capacity. Please try again in "
             f"{retry_after} seconds.")
         # The running turn is fresh, so N is close to the full 30
         # second route budget: an honest upper bound on the wait.
@@ -396,7 +396,7 @@ def test_1b_second_concurrent_turn_returns_429_at_the_route(monkeypatch):
             retry_after = int(second.headers["Retry-After"])
             assert 1 <= retry_after <= 30
             assert body["error"]["message"] == (
-                "Another chat turn is already running. Please try "
+                "At capacity. Please try "
                 f"again in {retry_after} seconds.")
             release.set()
             first_resp = await first
@@ -417,7 +417,7 @@ def test_1b_second_concurrent_turn_returns_429_at_the_route(monkeypatch):
     assert details["request_id"] != ""
     assert details["session_id"] != ""
     assert details["user_message_sent"] == (
-        "Another chat turn is already running. Please try again in "
+        "At capacity. Please try again in "
         f"{details['retry_after_seconds']} seconds.")
 
 
@@ -491,7 +491,7 @@ def test_3_second_concurrent_stream_gets_429(monkeypatch):
             assert body["error"]["code"] == "TURN_BUSY"
             retry_after = int(second.headers["Retry-After"])
             assert body["error"]["message"] == (
-                "Another chat turn is already running. Please try "
+                "At capacity. Please try "
                 f"again in {retry_after} seconds.")
             release.set()
             status1, body1 = await first
@@ -579,7 +579,7 @@ def test_4_rejection_writes_exactly_one_log_row(monkeypatch):
     assert "request_id" in details
     assert "session_id" in details
     assert details["user_message_sent"] == (
-        "Another chat turn is already running. Please try again in "
+        "At capacity. Please try again in "
         f"{details['retry_after_seconds']} seconds.")
     assert details["failure_point"] == "admission_control"
 

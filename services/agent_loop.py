@@ -114,7 +114,7 @@ class ChatTurnBusy(Exception):
 def admission_message(retry_after_seconds: int) -> str:
     """The exact 429 message for a rejected turn, naming N seconds."""
     return (
-        "Another chat turn is already running. Please try again in "
+        "At capacity. Please try again in "
         f"{retry_after_seconds} seconds."
     )
 
