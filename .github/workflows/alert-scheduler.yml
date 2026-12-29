@@ -12,6 +12,9 @@ name: Alert scheduler
 # or cleaned nothing never records as green. After the workers, the
 # Tier 3 heartbeat check (item 2.4) flags a missed run by operator
 # email when no successful heartbeat row exists in the last 2 hours.
+# Phase 2 WS7: the daily cleanup job also sends the Tier 2 daily
+# failure summary, one short email listing the failure counts by
+# mode for the last 24 hours.
 
 on:
   schedule:
@@ -89,6 +92,12 @@ jobs:
           }
           if [ "$EVENT_NAME" = "schedule" ] && [ "$EVENT_SCHEDULE" = "15 3 * * *" ]; then
             run_worker cleanup-alerts
+            # Tier 2 daily failure summary (Phase 2 WS7): one short
+            # email to the operator listing the failure counts by
+            # mode for the last 24 hours, and nothing else. It runs
+            # once a day, with the daily cleanup job, and the endpoint
+            # itself refuses a second send inside 24 hours.
+            run_worker send-daily-summary
           elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_JOB" != "hourly" ]; then
             run_worker "$INPUT_JOB"
           else
