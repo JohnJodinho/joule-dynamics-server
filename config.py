@@ -108,6 +108,15 @@ SUPABASE_SERVICE_ROLE_KEY = os.environ.get(
 )
 INTERNAL_API_KEY = os.environ.get("INTERNAL_API_KEY", "")
 
+# Phase 2 WS2 2.4 (Q9): operator notices go by email to this address.
+# Overridable by env var; the default is the address John chose.
+OPERATOR_ALERT_EMAIL = os.environ.get(
+    "OPERATOR_ALERT_EMAIL", "john.albarka.ibrahim@gmail.com")
+# Phase 2 WS2 2.4: the Tier 3 missed-run window, in hours. Flag when
+# no successful worker heartbeat row exists inside this window.
+OPERATOR_MISSED_RUN_HOURS = int(
+    os.environ.get("OPERATOR_MISSED_RUN_HOURS", "2"))
+
 # SEC-06: second barrier for the internal worker endpoints. Comma
 # separated list of caller IPs or CIDR blocks allowed to call them,
 # in addition to the X-Internal-Key header. Empty means no IP check:

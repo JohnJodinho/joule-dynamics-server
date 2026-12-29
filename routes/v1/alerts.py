@@ -257,6 +257,21 @@ def _is_internal_authorized(request: Request) -> bool:
     return False
 
 
+def _worker_response(result: dict) -> JSONResponse:
+    """Map a worker result dict to an honest HTTP status (item 2.1).
+
+    A worker that reports {"status": "error"} answers 502, so the
+    scheduler's curl --fail fails the run instead of recording a green
+    run while nothing was evaluated, sent or cleaned (finding FM1).
+    A successful run answers 200 and carries the worker counts
+    (checked, fired, sent, failed) in the body.
+    """
+    if isinstance(result, dict) and result.get("status") == "error":
+        return JSONResponse(
+            status_code=status.HTTP_502_BAD_GATEWAY, content=result)
+    return JSONResponse(status_code=status.HTTP_200_OK, content=result)
+
+
 @router.post("/internal/evaluate-alerts")
 async def trigger_alert_evaluation(request: Request):
     """Internal endpoint: evaluates all active subscriptions. Secured by X-Internal-Key header."""
@@ -264,7 +279,7 @@ async def trigger_alert_evaluation(request: Request):
         return JSONResponse(status_code=status.HTTP_403_FORBIDDEN, content={"error": "Forbidden"})
 
     from workers.alert_evaluator import evaluate_all_active_subscriptions
-    return await evaluate_all_active_subscriptions()
+    return _worker_response(await evaluate_all_active_subscriptions())
 
 
 @router.post("/internal/send-digests")
@@ -274,7 +289,7 @@ async def trigger_send_digests(request: Request):
         return JSONResponse(status_code=status.HTTP_403_FORBIDDEN, content={"error": "Forbidden"})
 
     from workers.digest_sender import send_pending_digests
-    return await send_pending_digests()
+    return _worker_response(await send_pending_digests())
 
 
 @router.post("/internal/cleanup-alerts")
@@ -284,8 +299,28 @@ async def trigger_cleanup_alerts(request: Request):
         return JSONResponse(status_code=status.HTTP_403_FORBIDDEN, content={"error": "Forbidden"})
 
     from workers.alert_cleanup import cleanup_stale_subscriptions
-    count = await cleanup_stale_subscriptions()
-    return {"status": "success", "deleted_count": count}
+    return _worker_response(await cleanup_stale_subscriptions())
+
+
+@router.post("/internal/check-scheduler-heartbeat")
+async def trigger_scheduler_heartbeat_check(request: Request):
+    """Internal endpoint: Tier 3 missed-run check (item 2.4).
+
+    Flags by operator email when no successful worker heartbeat row
+    exists in the last 2 hours. Answers 200 when a heartbeat was seen,
+    502 when runs are missed (the notice was sent, or was already sent
+    inside the window) or when the check itself failed, so a scheduled
+    check run fails visibly instead of going green on a missed run.
+    Secured by X-Internal-Key header.
+    """
+    if not _is_internal_authorized(request):
+        return JSONResponse(status_code=status.HTTP_403_FORBIDDEN, content={"error": "Forbidden"})
+
+    from services.operator_alerts import check_missed_worker_runs
+    result = await check_missed_worker_runs()
+    if result.get("status") == "ok":
+        return JSONResponse(status_code=status.HTTP_200_OK, content=result)
+    return JSONResponse(status_code=status.HTTP_502_BAD_GATEWAY, content=result)
 
 
 @router.post("/internal/run-all-workers")
@@ -300,11 +335,20 @@ async def trigger_all_workers(request: Request):
 
     eval_result = await evaluate_all_active_subscriptions()
     digest_result = await send_pending_digests()
-    cleanup_count = await cleanup_stale_subscriptions()
+    cleanup_result = await cleanup_stale_subscriptions()
 
-    return {
-        "status": "success",
+    results = {
         "evaluator": eval_result,
         "digests": digest_result,
-        "cleaned_subscriptions": cleanup_count,
+        "cleanup": cleanup_result,
+        "cleaned_subscriptions": cleanup_result.get("deleted_count", 0),
     }
+    if any(
+        isinstance(r, dict) and r.get("status") == "error"
+        for r in (eval_result, digest_result, cleanup_result)
+    ):
+        results["status"] = "error"
+        return JSONResponse(
+            status_code=status.HTTP_502_BAD_GATEWAY, content=results)
+    results["status"] = "success"
+    return JSONResponse(status_code=status.HTTP_200_OK, content=results)

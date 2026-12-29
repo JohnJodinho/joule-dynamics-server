@@ -12,6 +12,7 @@ from config import ALERT_COOLDOWN_HOURS, SUPABASE_SERVICE_ROLE_KEY, SUPABASE_URL
 from services.email_service import build_criteria_summary, send_alert_email
 from services.observability import setup_logger
 from services.supabase_service import execute_tool_rpc
+from services.worker_heartbeat import log_heartbeat, new_run_id
 
 logger = setup_logger(__name__)
 
@@ -335,11 +336,17 @@ def _update_subscription(client, sub_id, fields: dict) -> None:
     client.table("alert_subscriptions").update(fields).eq("id", sub_id).execute()
 
 
-async def _evaluate_subscription(sub: dict) -> bool:
-    """Evaluate one subscription against live data. True only if mail was sent."""
+async def _evaluate_subscription_outcome(sub: dict) -> str:
+    """Evaluate one subscription against live data.
+
+    Returns "fired" only when mail was sent, "failed" when the
+    subscription could not be evaluated or its mail could not be sent,
+    and "no_fire" otherwise. The plain boolean wrapper below keeps the
+    old call shape for existing callers and tests.
+    """
     criteria_type = sub["criteria_type"]
     if criteria_type == "digest":
-        return False
+        return "no_fire"
 
     evaluator = _EVALUATORS.get(criteria_type)
     if not evaluator:
@@ -351,7 +358,7 @@ async def _evaluate_subscription(sub: dict) -> bool:
             _update_subscription(_get_service_client(), sub["id"], {"needs_attention": True})
         except Exception as exc:
             logger.error(f"[evaluator] could not mark subscription {sub['id']} needs_attention: {exc}")
-        return False
+        return "failed"
 
     criteria = sub["criteria"] or {}
     # WS1 1.5: a property search that matches nothing can never fire.
@@ -376,19 +383,19 @@ async def _evaluate_subscription(sub: dict) -> bool:
                 "marking needs_attention"
             )
             await _mark_needs_attention(_get_service_client(), sub["id"])
-            return False
+            return "no_fire"
 
     condition_met, alert_body, fired_value = await evaluator(criteria)
     if not condition_met:
-        return False
+        return "no_fire"
 
     if not _has_changed(fired_value, sub.get("last_fired_value"), criteria):
         logger.info(f"[evaluator] sub {sub['id']} not fired: no change since last alert")
-        return False
+        return "no_fire"
 
     if _is_in_cooldown(sub):
         logger.info(f"[evaluator] sub {sub['id']} in cooldown, skipping")
-        return False
+        return "no_fire"
 
     summary = build_criteria_summary(criteria_type, criteria)
     sent = await send_alert_email(sub["email"], summary, alert_body, sub["unsubscribe_token"])
@@ -399,7 +406,7 @@ async def _evaluate_subscription(sub: dict) -> bool:
             "last_fired_at left unchanged so the next run retries"
         )
         _update_subscription(_get_service_client(), sub["id"], {"last_checked_at": now_iso})
-        return False
+        return "failed"
 
     _update_subscription(_get_service_client(), sub["id"], {
         "last_fired_at": now_iso,
@@ -408,11 +415,25 @@ async def _evaluate_subscription(sub: dict) -> bool:
         "needs_attention": False,
     })
     logger.info(f"[evaluator] fired alert for sub {sub['id']}: {criteria_type}")
-    return True
+    return "fired"
+
+
+async def _evaluate_subscription(sub: dict) -> bool:
+    """Evaluate one subscription against live data. True only if mail was sent."""
+    return await _evaluate_subscription_outcome(sub) == "fired"
 
 
 async def evaluate_all_active_subscriptions() -> dict:
-    """Fetch all active subscriptions, evaluate each, fire if condition met."""
+    """Fetch all active subscriptions, evaluate each, fire if condition met.
+
+    Returns the run counts, including "failed": subscriptions that could
+    not be evaluated or whose mail could not be sent. A failed fetch
+    returns {"status": "error"} with zero counts (item 2.1). A heartbeat
+    row is written at start and at completion, sharing one run id
+    (item 2.2).
+    """
+    run_id = new_run_id()
+    log_heartbeat("evaluator", run_id, "start", "started")
     client = _get_service_client()
     try:
         result = (
@@ -427,29 +448,42 @@ async def evaluate_all_active_subscriptions() -> dict:
         )
     except Exception as exc:
         logger.error(f"[evaluator] failed to fetch subscriptions: {exc}")
-        return {"status": "error", "message": str(exc)}
+        log_heartbeat(
+            "evaluator", run_id, "complete", "error", error=str(exc))
+        return {"status": "error", "message": str(exc),
+                "checked": 0, "fired": 0, "failed": 0}
 
     subs = result.data or []
     logger.info(f"[evaluator] evaluating {len(subs)} active subscriptions")
 
     fired_count = 0
     checked_count = 0
+    failed_count = 0
     now_iso = datetime.now(timezone.utc).isoformat()
 
     for sub in subs:
         checked_count += 1
         try:
-            fired = await _evaluate_subscription(sub)
-            if fired:
-                fired_count += 1
-            else:
-                client.table("alert_subscriptions").update({
-                    "last_checked_at": now_iso,
-                }).eq("id", sub["id"]).execute()
+            outcome = await _evaluate_subscription_outcome(sub)
         except Exception as exc:
+            failed_count += 1
             logger.error(f"[evaluator] error evaluating sub {sub['id']}: {exc}")
+            continue
+        if outcome == "fired":
+            fired_count += 1
+        elif outcome == "failed":
+            failed_count += 1
+        else:
+            client.table("alert_subscriptions").update({
+                "last_checked_at": now_iso,
+            }).eq("id", sub["id"]).execute()
 
     logger.info(
-        f"[evaluator] run complete: checked={checked_count} fired={fired_count}"
+        f"[evaluator] run complete: checked={checked_count} fired={fired_count} "
+        f"failed={failed_count}"
     )
-    return {"status": "success", "checked": checked_count, "fired": fired_count}
+    log_heartbeat(
+        "evaluator", run_id, "complete", "success",
+        checked=checked_count, fired=fired_count, failed=failed_count)
+    return {"status": "success", "checked": checked_count,
+            "fired": fired_count, "failed": failed_count}
