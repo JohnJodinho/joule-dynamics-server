@@ -21,7 +21,11 @@ from services.groq_client import (
     is_structural_error,
 )
 from services.market_registry import market_registry
-from services.observability import setup_logger
+from services.observability import (
+    ensure_db_counter,
+    get_db_counter,
+    setup_logger,
+)
 from services.prompts import PULSE_GREETING, build_system_prompt
 from services.query_router import classify_query
 from services.session import append_message, get_context_window
@@ -68,7 +72,7 @@ _SYNTHESIS_DIRECTIVE = {
         "You are now delivering your final response directly to the user in clear Markdown. "
         "Synthesize all real estate data gathered above into a helpful analysis. "
         "If any required parameters (dates, market name) were missing or a tool returned an error, "
-        "politely ask the user for clarification in your prose — do NOT output XML tags, tool calls, "
+        "politely ask the user for clarification in your prose. Do NOT output XML tags, tool calls, "
         "code blocks, or pseudo-function syntax of any kind. Respond only in natural language Markdown."
     ),
 }
@@ -94,6 +98,20 @@ _REPLY_FALLBACK = (
     "I was unable to retrieve the data needed to answer your question. "
     "Please try rephrasing, or ask 'What markets do you track?' to see all available options."
 )
+
+
+def _log_db_summary(path_used: str) -> None:
+    """One summary row per turn (Phase 2 workstream 3.1): the per-call
+    rows for the request summed from the per-request counter, never by
+    re-querying app_logs. The app_logs INSERTs themselves are excluded
+    because the counter only counts rows the logging helper recorded."""
+    counter = get_db_counter()
+    if counter is None:
+        return
+    logger.info(
+        "[agent_loop] db_summary",
+        extra={"details": counter.summary(path_used)},
+    )
 
 _FIXED_RESPONSES = {
     "OUT_OF_SCOPE": _REPLY_OUT_OF_SCOPE,
@@ -560,6 +578,10 @@ async def process_chat_message(
     session_context: dict,
 ) -> dict:
     """Main non-streaming chat handler."""
+    # Phase 2 workstream 3.1: the counter for this turn. The route
+    # resets it before the session lookup so the liveness SELECT
+    # counts; ensure here covers turns entered without the route.
+    ensure_db_counter()
     with propagate_attributes(session_id=session_id, tags=["real-estate-chat"]):
         get_client().update_current_span(input=user_query)
 
@@ -569,6 +591,7 @@ async def process_chat_message(
         if classification in _FIXED_RESPONSES:
             reply = _FIXED_RESPONSES[classification]
             get_client().update_current_span(output=reply)
+            _log_db_summary(classification)
             return {"reply": reply, "path_used": classification, "tools_called": [], "suggested_actions": [], "sources": []}
 
         messages, sources = await _build_chat_messages(user_query, session_id, session_context, classification)
@@ -596,6 +619,7 @@ async def process_chat_message(
 
         get_client().update_current_span(output=final_reply)
 
+        _log_db_summary(classification)
         return {
             "reply": final_reply,
             "path_used": classification,
@@ -612,6 +636,9 @@ async def stream_chat_message(
     session_context: dict,
 ) -> AsyncIterator[dict]:
     """SSE streaming chat handler."""
+    # Phase 2 workstream 3.1: the counter for this turn, as in
+    # process_chat_message above.
+    ensure_db_counter()
     with propagate_attributes(session_id=session_id, tags=["real-estate-chat", "stream"]):
         recent_history = get_context_window(session_id, limit=4)
         classification, tool_categories = await classify_query(user_query, recent_history=recent_history)
@@ -621,6 +648,7 @@ async def stream_chat_message(
             reply = _FIXED_RESPONSES[classification]
             yield {"type": "token", "token": reply}
             yield {"type": "done", "tools_called": [], "suggested_actions": [], "path_used": classification, "sources": []}
+            _log_db_summary(classification)
             return
 
         messages, sources = await _build_chat_messages(user_query, session_id, session_context, classification)
@@ -643,3 +671,4 @@ async def stream_chat_message(
                 "role": "assistant",
                 "content": compress_for_history(full_reply),
             })
+        _log_db_summary(classification)

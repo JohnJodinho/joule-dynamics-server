@@ -62,6 +62,114 @@ def get_route() -> str:
     return route_var.get()
 
 
+class DbCallCounter:
+    """Per-request count of database calls, for the db_summary row.
+
+    One counter lives on the request context (see db_counter_var). The
+    logging helper in this module increments it on every per-call row,
+    and the agent loop reads it when the turn ends. The app_logs
+    INSERTs themselves never pass through the helper, so the count
+    cannot include the logging of the count.
+    """
+
+    def __init__(self) -> None:
+        self.total = 0
+        self.by_operation: Dict[str, int] = {}
+        self.by_name: Dict[str, int] = {}
+        self.total_ms = 0.0
+
+    def record(self, operation: str, name: str, latency_ms: float) -> None:
+        self.total += 1
+        self.by_operation[operation] = self.by_operation.get(operation, 0) + 1
+        self.by_name[name] = self.by_name.get(name, 0) + 1
+        self.total_ms += latency_ms
+
+    def summary(self, path_used: str) -> Dict[str, Any]:
+        return {
+            "db_calls_total": self.total,
+            "db_calls_by_operation": dict(self.by_operation),
+            "db_calls_by_name": dict(self.by_name),
+            "db_total_ms": round(self.total_ms, 1),
+            "path_used": path_used,
+        }
+
+
+db_counter_var: ContextVar[Optional[DbCallCounter]] = ContextVar(
+    "db_call_counter", default=None)
+
+
+def reset_db_counter() -> DbCallCounter:
+    """Starts a fresh per-request counter and returns it.
+
+    Called by the chat routes before the session lookup, so the
+    session liveness SELECT counts toward the turn it belongs to.
+    """
+    counter = DbCallCounter()
+    db_counter_var.set(counter)
+    return counter
+
+
+def ensure_db_counter() -> DbCallCounter:
+    """Returns the current per-request counter, creating one if needed.
+
+    Called at the start of a chat turn so turns entered without the
+    route (tests, workers) still get a summary row.
+    """
+    counter = db_counter_var.get()
+    if counter is None:
+        counter = reset_db_counter()
+    return counter
+
+
+def get_db_counter() -> Optional[DbCallCounter]:
+    return db_counter_var.get()
+
+
+def record_db_call(operation: str, name: str, latency_ms: float) -> None:
+    """Adds one call to the current per-request counter, if there is one."""
+    counter = db_counter_var.get()
+    if counter is not None:
+        counter.record(operation, name, latency_ms)
+
+
+def log_db_call(
+    logger: logging.Logger,
+    *,
+    db_call: str,
+    operation: str,
+    table: str,
+    latency_ms: float,
+    rows_returned: int,
+    status: str,
+    error: Optional[str] = None,
+    args_keys: Any = (),
+    payload_bytes: Optional[int] = None,
+) -> None:
+    """Logs one row per database call and counts it for the turn summary.
+
+    Details carry parameter names only, never values: values can hold
+    property names, and the alert path can hold email addresses.
+    """
+    details: Dict[str, Any] = {
+        "db_call": db_call,
+        "operation": operation,
+        "table": table,
+        "latency_ms": round(latency_ms, 1),
+        "rows_returned": rows_returned,
+        "status": status,
+        "args_keys": sorted(str(k) for k in args_keys),
+    }
+    if payload_bytes is not None:
+        details["payload_bytes"] = payload_bytes
+    if status == "error" and error is not None:
+        details["error"] = error
+    logger.info(
+        f"[db] {db_call} {operation} {status}",
+        extra={"details": details},
+    )
+    record_db_call(operation, db_call, latency_ms)
+
+
 class JsonFormatter(logging.Formatter):
     """Formats one log record as one JSON object."""
 

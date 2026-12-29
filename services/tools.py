@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 import numpy as np
 
+from services.observability import setup_logger
 from services.tool_schemas import (
     COMMERCIAL_TOOLS,
     GENERATE_CONTACT_BUTTONS_TOOL,
@@ -12,6 +13,8 @@ from services.tool_schemas import (
     REAL_ESTATE_TOOLS,
     SUGGEST_ACTIONS_TOOL,
 )
+
+logger = setup_logger(__name__)
 
 __all__ = [
     "REAL_ESTATE_TOOLS",
@@ -242,10 +245,27 @@ def discover_tools(
         selected_tools = _rank_candidate_tools(
             tool_vectors, candidate_indices, user_query, top_k
         )
-    except Exception:
+    except Exception as exc:
+        # Phase 2 workstream 3.2: discovery used to fail silently into
+        # the hardcoded tool set. The failure is logged with the cause
+        # so a degraded turn is visible in app_logs.
+        fallback_names = (
+            "get_market_averages",
+            "get_market_snapshot",
+            "get_spike_alerts",
+        )
+        logger.warning(
+            f"[tools] discover_tools failed: {exc}; "
+            "falling back to hardcoded tools",
+            extra={"details": {
+                "status": "error",
+                "error": str(exc)[:500],
+                "fallback_tools": list(fallback_names),
+            }},
+        )
         selected_tools = [
             t for t in REAL_ESTATE_TOOLS
-            if t["function"]["name"] in ("get_market_averages", "get_market_snapshot", "get_spike_alerts")
+            if t["function"]["name"] in fallback_names
         ]
 
     return _attach_universal_tools(selected_tools, include_export)
