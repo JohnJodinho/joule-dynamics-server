@@ -65,7 +65,7 @@ class MockAssistantMessage:
         self.tool_calls = tool_calls
 
 
-async def mock_stream_synthesis(synth_messages: list, loop):
+async def mock_stream_synthesis(synth_messages: list, loop, budget=None):
     """Simulated async token stream replacing LLM synthesis without network calls."""
     yield {"type": "token", "token": "Simulated token stream."}
 
@@ -95,7 +95,7 @@ async def _run_tool_non_streaming(tool_name: str, tool_args: dict) -> dict:
     """Tests a single tool execution within run_agent_loop with mocked LLM calls."""
     call_count = 0
 
-    async def mock_retrieval(messages, active_tools, round_num, tool_results):
+    async def mock_retrieval(messages, active_tools, round_num, tool_results, budget=None):
         nonlocal call_count
         call_count += 1
         return MockAssistantMessage([MockToolCall("call_test_123", tool_name, tool_args)]) if call_count == 1 else MockAssistantMessage([])
@@ -136,7 +136,7 @@ async def _run_tool_streaming(tool_name: str, tool_args: dict) -> dict:
     """Tests a single tool execution within run_agent_loop_streaming with mocked LLM calls."""
     call_count = 0
 
-    async def mock_retrieval(messages, active_tools, round_num, tool_results):
+    async def mock_retrieval(messages, active_tools, round_num, tool_results, budget=None):
         nonlocal call_count
         call_count += 1
         return MockAssistantMessage([MockToolCall("call_stream_123", tool_name, tool_args)]) if call_count == 1 else MockAssistantMessage([])
