@@ -5,6 +5,13 @@ name: Alert scheduler
 # Daily at 03:15 UTC: clean up stale pending subscriptions.
 # Secrets required: RENDER_API_ENDPOINT (already used by render-wake) and
 # INTERNAL_API_KEY (same value as the Render env var of that name).
+#
+# Phase 2 WS2 2.1: each worker step inspects the response body, not just
+# the HTTP status. A worker that reports {"status": "error"} or a
+# non-zero failed count fails the step, so a run that evaluated, sent
+# or cleaned nothing never records as green. After the workers, the
+# Tier 3 heartbeat check (item 2.4) flags a missed run by operator
+# email when no successful heartbeat row exists in the last 2 hours.
 
 on:
   schedule:
@@ -48,10 +55,37 @@ jobs:
           echo
           run_worker() {
             echo "Calling $1"
-            curl --fail --silent --show-error --max-time 300 \
+            body_file="$(mktemp)"
+            http_code="$(curl --silent --show-error --max-time 300 \
+              -o "$body_file" -w "%{http_code}" \
               -X POST -H "X-Internal-Key: $INTERNAL_API_KEY" \
-              "$base/api/v1/internal/$1"
+              "$base/api/v1/internal/$1")"
+            echo "HTTP $http_code"
+            cat "$body_file"
             echo
+            if [ "$http_code" -ge 400 ]; then
+              echo "Worker $1 failed with HTTP $http_code"
+              rm -f "$body_file"
+              return 1
+            fi
+            python3 - "$body_file" "$1" <<'PYEOF'
+          import json, sys
+          path, name = sys.argv[1], sys.argv[2]
+          try:
+              body = json.load(open(path))
+          except Exception as exc:
+              print(f"Worker {name} returned an unparseable body: {exc}")
+              raise SystemExit(1)
+          if body.get("status") == "error":
+              print(f"Worker {name} reported error: {body.get('message', body)}")
+              raise SystemExit(1)
+          failed = body.get("failed", 0) or 0
+          if failed:
+              print(f"Worker {name} reported {failed} failed operations")
+              raise SystemExit(1)
+          print(f"Worker {name} ok: {body}")
+          PYEOF
+            rm -f "$body_file"
           }
           if [ "$EVENT_NAME" = "schedule" ] && [ "$EVENT_SCHEDULE" = "15 3 * * *" ]; then
             run_worker cleanup-alerts
@@ -61,3 +95,20 @@ jobs:
             run_worker evaluate-alerts
             run_worker send-digests
           fi
+      - name: Check scheduler heartbeat
+        env:
+          RENDER_API_ENDPOINT: ${{ secrets.RENDER_API_ENDPOINT }}
+          INTERNAL_API_KEY: ${{ secrets.INTERNAL_API_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$RENDER_API_ENDPOINT"
+          test -n "$INTERNAL_API_KEY"
+          base="${RENDER_API_ENDPOINT%/}"
+          base="${base%/health}"
+          # Tier 3 check (Phase 2 WS2 2.4): 502 when no successful worker
+          # heartbeat row exists in the last 2 hours, so the run fails
+          # visibly and the operator notice goes out by email.
+          curl --fail --silent --show-error --max-time 60 \
+            -X POST -H "X-Internal-Key: $INTERNAL_API_KEY" \
+            "$base/api/v1/internal/check-scheduler-heartbeat"
+          echo
