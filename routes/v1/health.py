@@ -1,13 +1,19 @@
 """
-Health check routes — v1.
+Health check routes, v1.
 
 Endpoints:
-  GET /health            — root-level liveness probe (Docker / load balancer)
-  GET /api/v1/health     — versioned health check
-  GET /api/v1/ready      — readiness probe (BE-04): 200 only when
+  GET /health            - root-level liveness probe (Docker / load balancer)
+  GET /api/v1/health     - versioned health check
+  GET /api/v1/ready      - readiness probe (BE-04): 200 only when
                            Supabase, Groq and the embedding service
                            all answer, otherwise 503 naming the
                            dependency that failed.
+
+Each endpoint also answers HEAD with the same status and no body.
+FastAPI's APIRoute does not add HEAD for GET routes the way plain
+Starlette routes do, so without an explicit HEAD route every HEAD
+probe answers 405. UptimeRobot's free-plan monitor checks with HEAD,
+so it reported the backend down while GET was healthy.
 """
 import asyncio
 
@@ -23,6 +29,8 @@ router = APIRouter(tags=["Health"])
 
 @router.get("/health", summary="Liveness probe")
 @router.get("/api/v1/health", summary="Versioned health check")
+@router.head("/health", summary="Liveness probe", include_in_schema=False)
+@router.head("/api/v1/health", summary="Versioned health check", include_in_schema=False)
 async def health():
     return {"status": "ok", "version": "v1"}
 
@@ -46,6 +54,7 @@ def _check_embedding() -> None:
 
 
 @router.get("/api/v1/ready", summary="Readiness probe")
+@router.head("/api/v1/ready", summary="Readiness probe", include_in_schema=False)
 async def ready():
     """BE-04: 200 only when every dependency answers.
 
