@@ -94,6 +94,11 @@ class ChatResponse(BaseModel):
     # neutral defaults, so existing clients are unaffected.
     degraded:         bool = False
     notice:           str = ""
+    # Phase 2 follow-on (final evaluation): the agent loop already
+    # returns cap_hit, but without this field the non-streaming
+    # response dropped it, while the SSE done event carries it.
+    # Same neutral default as degraded and notice above.
+    cap_hit:          bool = False
 
 
 class ErrorDetail(BaseModel):
@@ -384,6 +389,7 @@ async def handle_real_estate_chat(payload: ChatRequest, request: Request):
             sources=result.get("sources", []),
             degraded=result.get("degraded", False),
             notice=result.get("notice", ""),
+            cap_hit=result.get("cap_hit", False),
         )
 
     except asyncio.TimeoutError:
