@@ -31,6 +31,13 @@ import services.worker_heartbeat as hb
 from services.observability import JsonFormatter
 
 INTERNAL_KEY = "test-internal-key"
+# Fixed clock for the direct-call tests, which pass now=NOW explicitly.
+# The endpoint tests below stamp their fake rows relative to real
+# current time instead, because the endpoints call the checks with
+# no now argument and the checks then use real time. Stamping an
+# endpoint row relative to this fixed clock would go stale once
+# real time moves past the window (that is how
+# test_heartbeat_endpoint_ok_when_healthy broke on 30 Dec 2026).
 NOW = datetime(2026, 12, 30, 10, 0, tzinfo=timezone.utc)
 
 
@@ -109,8 +116,8 @@ class LogCapture:
         return False
 
 
-def _at(minutes_ago):
-    return (NOW - timedelta(minutes=minutes_ago)).isoformat()
+def _at(minutes_ago, base=NOW):
+    return (base - timedelta(minutes=minutes_ago)).isoformat()
 
 
 def _notice_row(alert, minutes_ago=30):
@@ -120,13 +127,13 @@ def _notice_row(alert, minutes_ago=30):
 
 
 def _heartbeat_row(worker, run_id, minutes_ago, phase="complete",
-                   status="success", failed=0):
+                   status="success", failed=0, base=NOW):
     return {"message": hb.HEARTBEAT_MESSAGE,
             "details": {"worker": worker, "run_id": run_id,
                         "phase": phase, "status": status,
                         "checked": 1, "fired": 0, "sent": 0,
                         "failed": failed},
-            "created_at": _at(minutes_ago)}
+            "created_at": _at(minutes_ago, base=base)}
 
 
 def _mail_patch():
@@ -320,43 +327,46 @@ class TestBackgroundSendStreak:
 # --- Tier 2: daily failure summary -------------------------------------------
 
 
-def _summary_rows():
+def _summary_rows(base=NOW):
+    def at(minutes_ago):
+        return _at(minutes_ago, base=base)
+
     rows = [
         {"message": "[groq_call] model=x ok", "details": {"status": "retry"},
-         "created_at": _at(60)},
+         "created_at": at(60)},
         {"message": "[groq_call] model=x ok", "details": {"status": "retry"},
-         "created_at": _at(120)},
+         "created_at": at(120)},
         {"message": "[groq_call] model=x daily limit",
-         "details": {"status": "daily_limit"}, "created_at": _at(180)},
+         "details": {"status": "daily_limit"}, "created_at": at(180)},
         {"message": "Methodology RAG retrieval failed: boom",
-         "details": {}, "created_at": _at(60)},
+         "details": {}, "created_at": at(60)},
         {"message": "[email] failed to=a@b.c: refused",
-         "details": {}, "created_at": _at(60)},
+         "details": {}, "created_at": at(60)},
         {"message": "[digest] digest email failed for subscription s1",
-         "details": {}, "created_at": _at(60)},
+         "details": {}, "created_at": at(60)},
         {"message": "Session lookup failed: refused",
-         "details": {}, "created_at": _at(60)},
+         "details": {}, "created_at": at(60)},
         {"message": "Dashboard read failed: refused",
-         "details": {}, "created_at": _at(60)},
+         "details": {}, "created_at": at(60)},
         {"message": "[agent_loop] admission_rejected",
          "details": {"failure_point": "admission_control"},
-         "created_at": _at(60)},
+         "created_at": at(60)},
         {"message": "[agent_loop] cap_hit",
-         "details": {"cap": 3}, "created_at": _at(60)},
+         "details": {"cap": 3}, "created_at": at(60)},
         {"message": "[db] get_property_snapshot rpc error",
          "details": {"db_call": "get_property_snapshot",
                      "operation": "rpc", "status": "error"},
-         "created_at": _at(60)},
+         "created_at": at(60)},
         # Not failures: a successful Groq call, a successful db call,
         # and a failure row older than the 24 hour window.
         {"message": "[groq_call] model=x ok", "details": {"status": "ok"},
-         "created_at": _at(60)},
+         "created_at": at(60)},
         {"message": "[db] get_property_snapshot rpc ok",
          "details": {"db_call": "get_property_snapshot",
                      "operation": "rpc", "status": "ok"},
-         "created_at": _at(60)},
+         "created_at": at(60)},
         {"message": "[email] failed to=a@b.c: refused",
-         "details": {}, "created_at": _at(60 + 24 * 60)},
+         "details": {}, "created_at": at(60 + 24 * 60)},
     ]
     return rows
 
@@ -593,7 +603,13 @@ class TestInternalEndpoints:
         return app
 
     def test_send_daily_summary_endpoint(self):
-        client = FakeClient(rows=_summary_rows())
+        # The endpoint calls the summary with no now argument, so it
+        # counts rows in the last 24 hours from real current time.
+        # The fake rows are stamped relative to real now, not the
+        # fixed NOW above, or this test would go stale the same way
+        # the heartbeat test below did.
+        now = datetime.now(timezone.utc)
+        client = FakeClient(rows=_summary_rows(base=now))
         with patch.object(oa, "_get_service_client",
                           return_value=client), \
              _mail_patch() as mail:
@@ -625,8 +641,14 @@ class TestInternalEndpoints:
         mail.assert_awaited_once()
 
     def test_heartbeat_endpoint_ok_when_healthy(self):
+        # The endpoint calls the checks with no now argument, so the
+        # healthy row is stamped 30 minutes before real current
+        # time. Stamping it relative to the fixed NOW above made
+        # this test fail once real time moved past 11:30 UTC on
+        # 30 Dec 2026, when the row fell out of the 2 hour window.
+        now = datetime.now(timezone.utc)
         client = FakeClient(rows=[
-            _heartbeat_row("evaluator", "r1", minutes_ago=30)])
+            _heartbeat_row("evaluator", "r1", minutes_ago=30, base=now)])
         with patch.object(oa, "_get_service_client",
                           return_value=client), \
              _mail_patch() as mail:
