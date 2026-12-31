@@ -1,425 +1,556 @@
 # Joule Dynamics Real Estate Intelligence Server (Pulse AI)
 
 [![FastAPI](https://img.shields.io/badge/FastAPI-005571?style=for-the-badge&logo=fastapi)](https://fastapi.tiangolo.com)
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org)
+[![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org)
 [![Groq LPU](https://img.shields.io/badge/Groq-LPU_Inference-F05A28?style=for-the-badge)](https://groq.com)
 [![Supabase](https://img.shields.io/badge/Supabase-PostgreSQL_%26_pgvector-3ECF8E?style=for-the-badge&logo=supabase&logoColor=white)](https://supabase.com)
 [![Resend](https://img.shields.io/badge/Resend-HTTPS_Email-000000?style=for-the-badge&logo=resend&logoColor=white)](https://resend.com)
 [![Langfuse](https://img.shields.io/badge/Langfuse-Observability-000000?style=for-the-badge&logo=langfuse&logoColor=white)](https://langfuse.com)
 [![Render](https://img.shields.io/badge/Render-Docker-46E3B7?style=for-the-badge&logo=render&logoColor=black)](https://render.com)
 
----
+The backend for the Joule Dynamics real estate dashboard at
+[jouledynamics.me](https://jouledynamics.me). It answers natural
+language questions about short-let markets, rates, availability and
+price changes, and it runs the alert and digest system that watches
+those markets and emails subscribers. It also hosts Amara, a
+customer support RAG assistant for Amara Home and Kitchen.
 
-## 1. Executive Summary
+The service is a FastAPI application in Python 3.11, deployed as a
+Docker container on Render with two uvicorn workers. Market data
+lives in Supabase (PostgreSQL with pgvector). Language model calls
+go to Groq. Embeddings come from a separate authenticated inference
+service that serves BGE-base 768-dim. Email goes through Resend,
+with SMTP as a fallback.
 
-**Joule Dynamics Server** is a high-throughput, agentic inference backend engineered specifically to power the **Real Estate Telemetry & Rate Intelligence Dashboard (Pulse AI)**.
+## What this service does
 
-Operating far beyond standard CRUD paradigms, this server functions as an autonomous reasoning engine that compiles unstructured, natural-language investor queries into deterministic, parameterized **PostgreSQL PL/pgSQL stored procedures**, **window function aggregations**, and **pgvector semantic scans**. By combining ultra-low-latency LPU inference (Groq) with hierarchical schema gating, Server-Sent Events (SSE), and an autonomous double opt-in alert dispatch engine, the system delivers real-time market snapshots, rate change notifications, and geographic proximity analytics with sub-second time-to-first-token.
+- **Pulse AI chat.** A visitor asks a question in plain language,
+  for example the average nightly rate in a market, or which
+  listings changed price this week. The service routes the question,
+  picks the relevant database tools by embedding similarity, runs
+  them against Supabase stored procedures, and synthesises an answer
+  with the large model. Answers arrive as a normal JSON reply or as
+  a streamed Server-Sent Events feed.
+- **Dashboard data.** Read endpoints serve the KPIs, market
+  averages, volatility, property detail, scrape health and run
+  history that the frontend dashboard renders.
+- **Methodology RAG.** Questions about how the numbers are
+  calculated are answered from a methodology knowledge base stored
+  in Supabase, retrieved by vector similarity.
+- **Amara RAG.** Customer support questions for Amara Home and
+  Kitchen are answered from a curated knowledge base, through its
+  own admission gate and its own route.
+- **Alert subscriptions.** A visitor can ask to be alerted about
+  price spikes, rate changes, price thresholds, availability
+  changes, new listings, removed listings, anomalies, volatility
+  or trend reversals, or to receive a scheduled market digest.
+  Subscriptions are double opt-in: a confirmation email must be
+  clicked before anything is sent. Background workers evaluate
+  active subscriptions, send digests at the hour each subscriber
+  chose, and clean up unconfirmed subscriptions.
+- **Operator alerts.** A daily failure summary and immediate
+  notices go to the operator by email when the quota is exhausted,
+  the scheduler misses runs, background sends fail repeatedly, the
+  embedding service fails repeatedly, or the database is down.
 
----
-
-## 2. System Architecture (The AI Pipeline)
-
-The telemetry backend utilizes an asynchronous, non-blocking pipeline spanning intent classification, localized dynamic tool retrieval, database execution, and streaming synthesis.
-
-```
-                           ┌─────────────────────────────────────────────────────────────┐
-                           │               Client Query via SSE Protocol                 │
-                           │            POST /api/v1/real-estate/chat/stream             │
-                           └──────────────────────────────┬──────────────────────────────┘
-                                                          │
-                                                          ▼
-                           ┌─────────────────────────────────────────────────────────────┐
-                           │          1. INTENT ROUTING & CATEGORY GATING                │
-                           │          Model: openai/gpt-oss-20b (~150ms)                 │
-                           │          • Classifies: PATH_A | PATH_B | BOTH | etc.        │
-                           │          • Tags Domain: ["MARKET", "ANOMALY", "GEO"...]     │
-                           │          • Alert Shortcut: Direct Gating to Subscription    │
-                           └──────────────────────────────┬──────────────────────────────┘
-                                                          │
-                                                          ▼
-                           ┌─────────────────────────────────────────────────────────────┐
-                           │          2. DYNAMIC TOOL DISCOVERY (Embedding Engine)       │
-                           │          Model: BGE (bge-base-768-v1) via authenticated inference API     │
-                           │          • Filters registry by domain categories            │
-                           │          • Cosine similarity ranking on tool descriptions   │
-                           │          • Injects Top-3 Tools + Universal Action Tools     │
-                           └──────────────────────────────┬──────────────────────────────┘
-                                                          │
-                                                          ▼
-                           ┌─────────────────────────────────────────────────────────────┐
-                           │          3. BRAIN & AGENTIC SYNTHESIS LOOP                  │
-                           │          Model: openai/gpt-oss-120b                         │
-                           │          • Multi-step tool orchestration (max 2 rounds)     │
-                           │          • Single-turn terminal tool break & directive      │
-                           │          • Parameter clamping & alias normalization         │
-                           │          • Execution via PostgREST RPC & pgvector RAG       │
-                           └──────────────────────────────┬──────────────────────────────┘
-                                                          │
-                                                          ▼
-                           ┌─────────────────────────────────────────────────────────────┐
-                           │          4. SERVER-SENT EVENTS (SSE) STREAMING              │
-                           │          • event: status       (Routing state)              │
-                           │          • event: tool_call    (Active DB RPC payload)      │
-                           │          • event: token        (Live Markdown tokens)       │
-                           │          • event: done         (Final + Action Chips)       │
-                           └──────────────────────────────┬──────────────────────────────┘
-                                                          │
-                                                          ▼
-                           ┌─────────────────────────────────────────────────────────────┐
-                           │          5. ACTION RESOLVER ENGINE (Modular Fallback)       │
-                           │          • Dynamically infers relevant action button chips  │
-                           │          • Contextual follow-up suggestions per domain      │
-                           └─────────────────────────────────────────────────────────────┘
-```
-
-### Pipeline Lifecycle:
-
-1. **Routing & Intent Disambiguation:** Fast-path classifier (`openai/gpt-oss-20b`) categorizes the query into one of 6 pathways (`PATH_A` Live Data, `PATH_B` Methodology/RAG, `BOTH` Hybrid, `GREETING`, `COMMERCIAL_HANDOFF`, `OUT_OF_SCOPE`) and tags domain categories. When a user provides alert monitoring parameters (criteria + email), the router bypasses general retrieval and gates directly to `create_alert_subscription`.
-2. **Context-Aware Dynamic Schema Gating:** To prevent token bloat (saving >75% of prompt tokens), the authenticated BGE inference API ranks tool schemas against the user prompt (enriched with conversational history) and exposes strictly the Top-3 relevant tools + universal actions. The app caches tool vectors in memory and requests query vectors from the API.
-3. **Autonomous Execution Loop (Max 2 Rounds):** The synthesis engine (`openai/gpt-oss-120b`) generates JSON function call payloads and dispatches them against Supabase PostgREST RPC endpoints. For terminal tools (`create_alert_subscription`, `generate_data_export`, `generate_contact_buttons`, `suggest_actions`), the loop executes immediately in 1 turn, injecting an `_ACTION_DIRECTIVE` to deliver a clean confirmation without regenerating past tables.
-4. **Action Resolver Engine:** Decoupled in `services/action_resolver.py`, the system guarantees that interactive follow-up chips (`suggest_actions`) are always dispatched to the UI even if the LLM omits them in its generation.
-
----
-
-## 3. Tool Registry & Agentic Framework
-
-The agent has direct access to specialized tools mapping to PostgreSQL PL/pgSQL stored procedures, geospatial calculations, background file exporters, and subscription provisioning:
-
-| Category              | Tool Name                       | Database / Execution Target            | Technical Function & Capabilities                                                                                         |
-| --------------------- | ------------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| **Market & KPIs**     | `get_real_estate_kpis`          | `public.get_real_estate_kpis`          | Aggregates portfolio KPIs (active properties, 7d delta, 25%+ price surge count, scrape health).                           |
-| **Market & KPIs**     | `get_market_averages`           | `public.get_market_averages`           | Calculates nightly rates and 7-day trailing baseline averages using SQL window functions.                                 |
-| **Market & KPIs**     | `get_market_snapshot`           | `public.get_market_snapshot`           | Single-day comprehensive summary: active inventory, min/max rates, and occupancy rate %.                                  |
-| **Market & KPIs**     | `get_market_trend`              | `public.get_market_trend`              | Multi-day historical rate trajectory (up to 90 days) across tracked market regions.                                       |
-| **Market & KPIs**     | `get_market_rate_changes`       | `public.get_market_rate_changes`       | Counts properties with ANY nightly rate increase or decrease over lookback window (not just spikes).                      |
-| **Market & KPIs**     | `get_tracked_markets`           | `public.get_tracked_markets`           | Returns platform coverage, listing volumes, and operational regions in the database.                                      |
-| **Market & KPIs**     | `get_recently_changed_tracking` | `public.get_recently_changed_tracking` | Audit log of listings newly activated or paused in the scraping registry.                                                 |
-| **Anomalies**         | `get_spike_alerts`              | `public.get_spike_alerts`              | Scans for sudden rate spikes exceeding configurable threshold (default 25% over 7d baseline).                             |
-| **Anomalies**         | `get_rate_anomaly_report`       | `public.get_rate_anomaly_report`       | Deep pricing anomaly investigation: lists previous rates, baseline delta, and deviation %.                                |
-| **Anomalies**         | `get_most_volatile_properties`  | `public.get_most_volatile_properties`  | Ranks properties with the highest dynamic pricing frequency and variance over lookback window.                            |
-| **Listings & Rates**  | `get_property_snapshot`         | `public.get_property_snapshot`         | Single-listing telemetry: bedrooms, coordinates, current rate, 7d baseline, and availability.                             |
-| **Listings & Rates**  | `get_property_detail`           | `public.get_property_detail`           | Comprehensive listing metadata, room configurations, amenities, host details, and current pricing.                        |
-| **Listings & Rates**  | `get_property_rate_changes`     | `public.get_property_rate_changes`     | Chronological price revision log tracking exact host rate adjustments over time.                                          |
-| **Listings & Rates**  | `compare_properties`            | `public.compare_properties`            | Multi-property side-by-side comparison across pricing, occupancy, and bedroom configurations.                             |
-| **Listings & Rates**  | `search_properties`             | `public.search_properties`             | Multi-parameter search filtered by market, bedroom count, platform, availability, and search terms.                       |
-| **Listings & Rates**  | `get_availability_rate`         | `public.get_availability_rate`         | Computes calendar booking ratios, vacancy percentage, and active inventory metrics.                                       |
-| **Geospatial**        | `geocode_address`               | _Mapbox Geocoding Worker_              | Translates natural language addresses/landmarks into decimal latitude/longitude coordinates.                              |
-| **Geospatial**        | `get_nearby_properties`         | `public.get_nearby_properties`         | Executes Haversine radius queries on geographic coordinates to find nearest listings.                                     |
-| **Geospatial**        | `get_distance_km`               | `public.get_distance_km`               | PostGIS / mathematical straight-line distance computation between two property UUIDs.                                     |
-| **Universal Actions** | `generate_data_export`          | _Appwrite Storage Worker_              | Compiles structured real estate analysis into downloadable Markdown (`.md`) or CSV reports.                               |
-| **Universal Actions** | `suggest_actions`               | _SSE UI Protocol_                      | Dispatches native interactive action chips/buttons to guide user follow-ups and next steps.                               |
-| **Universal Actions** | `generate_contact_buttons`      | _Local Worker_                         | Generates interactive Email and WhatsApp contact buttons for bespoke engineering inquiries.                               |
-| **Alerts & Monitor**  | `create_alert_subscription`     | _Alert Service Worker_                 | Provisions double opt-in subscriptions for market anomalies, price thresholds, availability shifts, or scheduled digests. |
-
----
-
-## 4. Alert Subscriptions & Background Workers Subsystem
-
-Pulse AI features an autonomous alert monitoring and notification engine that monitors live market telemetry and dispatches emails via double opt-in verification.
+## How a chat turn works
 
 ```
-                    ┌────────────────────────────────────────────────────────┐
-                    │            User Requests Alert via Chat or API         │
-                    │               "Alert me when Miami rates spike"        │
-                    └───────────────────────────┬────────────────────────────┘
-                                                │
-                                                ▼
-                    ┌────────────────────────────────────────────────────────┐
-                    │         1. PROVISION PENDING SUBSCRIPTION              │
-                    │         • Status: pending_confirmation                 │
-                    │         • Secure Token: secrets.token_urlsafe(32)      │
-                    │         • Expiry: 48 hours                             │
-                    └───────────────────────────┬────────────────────────────┘
-                                                │
-                                                ▼
-                    ┌────────────────────────────────────────────────────────┐
-                    │         2. VERIFICATION EMAIL DISPATCH                 │
-                    │         • Primary: Resend REST API (HTTPS Port 443)    │
-                    │         • Fallback: Gmail SMTP (Port 587/465)          │
-                    └───────────────────────────┬────────────────────────────┘
-                                                │ User clicks link:
-                                                │ GET /api/v1/alerts/confirm?token=...
-                                                ▼
-                    ┌────────────────────────────────────────────────────────┐
-                    │         3. ACTIVATION & WELCOME PREVIEW                │
-                    │         • Status: active                               │
-                    │         • Sends Instant Welcome & Diagnostic Email     │
-                    └───────────────────────────┬────────────────────────────┘
-                                                │
-                                                ▼
-                    ┌────────────────────────────────────────────────────────┐
-                    │         4. AUTONOMOUS WORKER EVALUATION                │
-                    │         • POST /api/v1/internal/evaluate-alerts        │
-                    │         • POST /api/v1/internal/send-digests           │
-                    │         • POST /api/v1/internal/cleanup-alerts         │
-                    │         • Cooldown Safeguard: 24h per subscription     │
-                    │         • Max Cap: 5 subscriptions per email           │
-                    └────────────────────────────────────────────────────────┘
+Client question
+  -> session check and rate limit (10/min, 50/day per session)
+  -> admission gate (1 turn per worker, 2 workers)
+  -> router model (gpt-oss-20b) classifies the question
+  -> tool discovery: BGE embeddings rank the tool registry,
+     top 3 tools plus universal actions are exposed
+  -> synthesis loop (gpt-oss-120b), up to 3 main-model calls
+     per turn, with fallback chain 120b, qwen3.8-27b, gpt-oss-20b
+  -> tools run against Supabase stored procedures and pgvector
+  -> answer returned as JSON, or streamed as SSE events
 ```
 
-### Supported Criteria Types (10 Monitors)
+The router classifies each question into a pathway: live market
+data, methodology, both, greeting, commercial handoff, or out of
+scope. Alert requests are gated straight to the subscription tool
+instead of general retrieval. Tool schemas are ranked against the
+question (enriched with conversation history) so only the relevant
+tools reach the synthesis model, which keeps prompt tokens down.
 
-- `spike`: Rate surges exceeding configurable % threshold over 7-day baseline.
-- `rate_change`: Any nightly rate adjustment (increases or decreases) in target market.
-- `price_threshold`: Nightly rate crossing above or below a specific numerical target.
-- `availability_change`: Specific listing transitions to available, booked, or any state change.
-- `new_listing`: New properties indexed in target market region.
-- `tracking_removed`: Active properties paused or removed from telemetry.
-- `anomaly`: Statistical pricing deviations beyond standard deviations.
-- `volatility`: High-frequency dynamic rate fluctuations.
-- `trend_reversal`: Trajectory shift (e.g., market transitioning from falling to rising).
-- `digest`: Scheduled daily or weekly market intelligence summary.
+The synthesis loop calls tools, reads the results, and answers.
+Terminal tools (create an alert subscription, generate a data
+export, generate contact buttons, suggest follow-up actions) run
+immediately in one turn. If the turn reaches the cap of 3
+main-model calls, it still answers from the data already retrieved,
+marks the reply degraded, and tells the user the answer is
+partial. The non-streaming reply carries `cap_hit` and `degraded`
+flags; the SSE `done` event carries them too.
 
-### Dual-Transport Email Dispatch Subsystem
+Limits that shape every turn:
 
-Cloud container environments may block outbound TCP traffic on traditional SMTP ports (`587` and `465`). To improve email deliverability:
+- Route budget: 30 seconds per chat turn. A turn that runs past it
+  answers 504.
+- Per-call timeout: 30 seconds on each Groq call.
+- Main-model cap: 3 calls per turn
+  (`GROQ_MAX_MAIN_MODEL_CALLS_PER_TURN`), 3 fallback calls per
+  turn, 3 retries per call (`GROQ_MAX_RETRIES_PER_CALL`). A retry
+  is never started if its wait would push the turn past about 20
+  seconds; the caller moves on to the fallback model instead.
+- Groq free tier, per model: 10 requests per minute, 100 requests
+  per day, 8,000 tokens per minute, 200,000 tokens per day. The
+  per-minute token limit is what bites first under load, not the
+  daily request limit.
+- Daily chat turn budget: 25 turns a day. This is an operating
+  envelope, not a limit enforced in code. The enforced limits are
+  the per-session 10 per minute and 50 per day, and the Groq daily
+  quota.
+- Admission: one chat turn at a time per worker, and there are 2
+  workers, so 2 chat turns can run at once system-wide. A further
+  turn is answered 429 at once with "At capacity. Please try again
+  in N seconds." and burns no quota. Amara has its own independent
+  gate of the same shape, so 2 Amara turns can also run at once.
 
-1. **Primary Transport, Resend REST API:** Operates strictly over **HTTPS port 443**, bypassing all firewall restrictions.
-2. **Fallback Transport, SMTP:** Standard TLS/SSL dispatch for environments with open SMTP ports.
+## API reference
 
----
+Interactive documentation is at `/docs` when the service is
+running. All JSON routes below are under `/api/v1` unless noted.
 
-## 5. Observability & Diagnostics
+### Health and service root
 
-Every request and worker job passing through `joule-dynamics-server` is instrumented with **Langfuse** and **OpenTelemetry**:
+| Method | Endpoint | Description |
+| ------ | -------- | ----------- |
+| GET | `/` | Service name, version and a link to the readiness probe. |
+| GET, HEAD | `/health` | Liveness probe. Answers `{"status": "ok", "version": "v1"}`. |
+| GET, HEAD | `/api/v1/health` | Versioned health check. |
+| GET, HEAD | `/api/v1/ready` | Readiness probe. Answers 200 only when Supabase, Groq and the embedding service all answer; otherwise 503 naming the dependency that failed. |
 
-```
-[Trace: chat-session-001]
- ├── [Span: router-classification]      Model: openai/gpt-oss-20b  Tokens: 210  Latency: 148ms
- ├── [Span: dynamic-tool-discovery]    Model: bge-base-768-v1 API    Ranked: 19   Latency: remote
- ├── [Generation: agent-round-1]       Model: openai/gpt-oss-120b Tokens: 480  Latency: 610ms
- │    └── [Tool: get_market_snapshot]  Status: success            Rows: 1      Latency: 45ms
- └── [Generation: agent-synthesis]     Model: openai/gpt-oss-120b Tokens: 320  Latency: 410ms
-```
+HEAD is declared explicitly on the health endpoints. FastAPI 0.115.0
+does not add HEAD to GET routes the way plain Starlette routes do,
+so without the explicit declaration a HEAD probe answers 405. The
+UptimeRobot monitor checks with HEAD, so this matters; see
+Operations.
 
-- **Step-by-Step Trajectory Tracking:** Captures multi-round LLM tool calls, arguments, database query responses, and final streaming text.
-- **Worker & Email Telemetry:** Traces background alert evaluations, digest dispatches, and token cleanups.
+### Pulse AI chat (`/api/v1/real-estate`)
 
----
+| Method | Endpoint | Description |
+| ------ | -------- | ----------- |
+| POST | `/api/v1/real-estate/session` | Issues a server-signed session id, returned in the body and set as an HttpOnly cookie (1 hour). Issuance is rate limited per caller IP at 10 per minute and 50 per day. Answers 503 if no signing secret is configured. |
+| GET | `/api/v1/real-estate/session/history` | Conversation history for the current session. |
+| POST | `/api/v1/real-estate/chat` | Non-streaming chat. Returns the full reply as JSON, with `reply`, `tools_called`, `suggested_actions`, `degraded` and `cap_hit`. |
+| POST | `/api/v1/real-estate/chat/stream` | Streaming chat over Server-Sent Events. |
+| GET | `/api/v1/real-estate/chat/starters` | Suggested starter prompts for the chat UI. |
 
-## 6. API Contracts & Streaming Protocol
-
-### Chat Endpoints
-
-#### 1. Streaming Chat: `POST /api/v1/real-estate/chat/stream`
-
-- **Headers:** `Content-Type: application/json`, `Accept: text/event-stream`
-- **Request Body:**
+Chat request body:
 
 ```json
 {
   "message": "What is the average nightly rate in Miami for 2-bedroom listings?",
-  "session_id": "usr_session_8f92a",
-  "context": {
-    "market": "Miami"
-  }
+  "session_id": "usr_session_8f92a"
 }
 ```
 
-##### Event Stream Chunks:
+`message` is required, 1 to 2000 characters. `session_id` is
+optional; a session is issued by `POST /session` when none is
+given. The context window keeps the last 6 turns of a session.
 
-- `event: status` -> `{"classification": "PATH_A"}`
-- `event: tool_call` -> `{"tool": "get_market_averages", "args": {"market_param": "Miami"}}`
-- `event: token` -> `{"text": "In Miami, the average rate..."}`
-- `event: done` -> Final payload including `reply`, `tools_called`, and `suggested_actions`.
+SSE event types on the stream: `status` (routing state),
+`tool_call` (the database call being run), `token` (live answer
+text), `done` (final payload with the reply, tools called and
+suggested actions), and `error` when a turn fails.
 
-#### 2. Non-Streaming Chat: `POST /api/v1/real-estate/chat`
+### Dashboard data (`/api/v1/real-estate/dashboard`)
 
-Returns complete JSON payload for non-streaming consumers.
+| Method | Endpoint | Description |
+| ------ | -------- | ----------- |
+| GET | `/api/v1/real-estate/dashboard/kpis` | Portfolio KPIs: active properties, 7 day delta, surge count, scrape health. |
+| GET | `/api/v1/real-estate/dashboard/volatility` | Most volatile properties. |
+| GET | `/api/v1/real-estate/dashboard/volatility/paged` | Paged volatility list. |
+| GET | `/api/v1/real-estate/dashboard/properties` | Property list. |
+| GET | `/api/v1/real-estate/dashboard/markets` | Tracked markets and listing volumes. |
+| GET | `/api/v1/real-estate/dashboard/property/{property_id}` | One property in detail. |
+| GET | `/api/v1/real-estate/dashboard/scrape-health` | Scraper health by market. |
+| GET | `/api/v1/real-estate/dashboard/recent-runs` | Recent scrape runs. |
+| GET | `/api/v1/real-estate/dashboard/runs` | Scrape run history. |
 
-#### 3. Starter Suggestions: `GET /api/v1/real-estate/chat/starters`
+Rate windows used by the market tools, in days: trend 14, anomaly
+30, spike 7, volatile 14, rate changes 7.
 
-Returns curated prompt starter buttons tailored to current market conditions.
+### Amara RAG (`/api/v1/rag`)
 
----
+| Method | Endpoint | Description |
+| ------ | -------- | ----------- |
+| POST | `/api/v1/rag/chat` | Customer support chat for Amara Home and Kitchen, answered from the curated knowledge base in `kb_docs.py`. |
+| POST | `/api/v1/rag/refresh` | Reloads the Amara knowledge base embeddings without a restart. |
 
-### Alert & Subscription Endpoints
+The deprecated `POST /api/rag/chat` route still forwards to
+`/api/v1/rag/chat` for backwards compatibility.
 
-#### 1. Confirm Subscription: `GET /api/v1/alerts/confirm?token={token}`
+### Alert subscriptions (`/api/v1/alerts`)
 
-Activates a pending subscription when clicked by the user from their confirmation email. Returns styled HTML confirmation and dispatches the welcome preview email.
+| Method | Endpoint | Description |
+| ------ | -------- | ----------- |
+| GET | `/api/v1/alerts/confirm?token=...` | Activates a pending subscription. Returns a styled HTML confirmation page and sends the welcome email. Bogus tokens answer 400. |
+| POST | `/api/v1/alerts/resend-confirmation` | Resends the confirmation email for a pending subscription. |
+| GET | `/api/v1/alerts/unsubscribe?token=...` | Cancels a subscription at once. Clicking again answers "Already Unsubscribed". Bogus tokens answer 400. |
 
-#### 2. Unsubscribe: `GET /api/v1/alerts/unsubscribe?token={token}`
+Subscription rules: confirmation links expire after 48 hours.
+A fired alert does not fire again for the same subscription
+within 24 hours. At most 5 subscriptions per email address.
+Digests are sent only at the hour each subscriber chose (UTC);
+a missed due hour is sent at the next worker run.
 
-Immediately cancels an active subscription.
+Criteria types: `spike`, `rate_change`, `price_threshold`,
+`availability_change`, `new_listing`, `tracking_removed`,
+`anomaly`, `volatility`, `trend_reversal`, `digest`.
 
----
+### Internal worker endpoints (`/api/v1/internal`)
 
-### Internal Worker & Cron Endpoints (Secured)
+All of these require the header `X-Internal-Key:
+<INTERNAL_API_KEY>`. They are called by GitHub Actions, not by
+users. An optional IP allowlist (`INTERNAL_ALLOWED_IPS`) can add
+a second barrier.
 
-All internal endpoints require header: `X-Internal-Key: <INTERNAL_API_KEY>`.
+| Method | Endpoint | Description |
+| ------ | -------- | ----------- |
+| POST | `/api/v1/internal/evaluate-alerts` | Evaluates active subscriptions against current telemetry and fires the ones whose criteria are met. |
+| POST | `/api/v1/internal/send-digests` | Compiles and sends digests that are due. |
+| POST | `/api/v1/internal/cleanup-alerts` | Deletes unconfirmed subscriptions older than 48 hours. |
+| POST | `/api/v1/internal/check-scheduler-heartbeat` | Checks that a successful worker heartbeat exists inside the missed-run window. |
+| POST | `/api/v1/internal/send-daily-summary` | Sends the daily failure summary to the operator. |
+| POST | `/api/v1/internal/run-all-workers` | Runs evaluate, digests and cleanup in sequence. |
 
-| Method | Endpoint                           | Description                                                          |
-| ------ | ---------------------------------- | -------------------------------------------------------------------- |
-| `POST` | `/api/v1/internal/evaluate-alerts` | Evaluates active subscriptions against current database telemetry.   |
-| `POST` | `/api/v1/internal/send-digests`    | Compiles and dispatches pending daily/weekly market digests.         |
-| `POST` | `/api/v1/internal/cleanup-alerts`  | Deletes unconfirmed subscriptions older than 48 hours.               |
-| `POST` | `/api/v1/internal/run-all-workers` | Master trigger executing evaluate, digest, and cleanup sequentially. |
+## Configuration
 
----
+All configuration comes from environment variables; code defaults
+apply when a variable is unset, and an explicitly set variable
+always wins. Never put a real secret in source control. The
+`.env` file is for local development only.
 
-### System & Health Endpoints
+### Required
 
-- `GET /health`: Liveness probe for Docker / load balancers.
-- `GET /api/v1/health`: Versioned health status check.
-- `POST /api/v1/rag/chat`: Amara Home & Kitchen customer support RAG chat.
+| Variable | Purpose |
+| -------- | ------- |
+| `GROQ_API_KEY` | Groq API key, used for routing, synthesis and Amara chat. |
+| `SUPABASE_URL` | Supabase project URL. |
+| `SUPABASE_KEY` | Supabase app key, used for database access. |
+| `EMBEDDING_MODEL_API_KEY` | Key for the embedding inference service. `RAG_API_KEY` is accepted as a compatibility fallback. |
+| `CONTACT_EMAIL` | Business contact email shown in contact actions. The app fails at startup with a named error if this is unset. |
+| `INTERNAL_API_KEY` | Secret for the `X-Internal-Key` header on the internal worker endpoints. |
 
----
+### Models and call budgets
 
-## 7. Local Development & Environment Setup
+| Variable | Default | Purpose |
+| -------- | ------- | ------- |
+| `GROQ_ROUTE_MODEL` | `openai/gpt-oss-20b` | Routing and classification model. |
+| `GROQ_FALLBACK_ROUTE_MODEL` | `qwen/qwen3.8-27b` | Fallback routing model. |
+| `GROQ_SYNTHESIS_MODEL` | `openai/gpt-oss-120b` | Main synthesis model. |
+| `GROQ_FALLBACK_SYNTHESIS_MODEL` | `qwen/qwen3.8-27b` | Fallback synthesis model. |
+| `GROQ_THIRD_SYNTHESIS_MODEL` | Value of `GROQ_ROUTE_MODEL` | Third model in the synthesis chain, so no model is tried twice. Chain: 120b, then qwen3.8-27b, then gpt-oss-20b. |
+| `GROQ_MAX_MAIN_MODEL_CALLS_PER_TURN` | `3` | Cap on main-model calls per chat turn. |
+| `GROQ_MAX_FALLBACK_CALLS_PER_TURN` | `3` | Cap on fallback-model calls per chat turn. |
+| `GROQ_MAX_RETRIES_PER_CALL` | `3` | Retries per Groq call. |
+| `CHAT_MAX_CONCURRENT_TURNS` | `1` | Chat turns admitted per worker. Effective system-wide limit is 2, one per worker. Raise only with a paid Groq tier. |
+| `CHAT_ADMISSION_RETRY_AFTER_SECONDS` | `30` | Fallback try-again seconds for the admission 429 when no running turn is tracked. |
+| `RAG_MAX_CONCURRENT_TURNS` | `1` | Amara turns admitted per worker. Independent of the chat gate. |
+| `RAG_ADMISSION_RETRY_AFTER_SECONDS` | `30` | Fallback try-again seconds for the Amara admission 429. |
+| `METHODOLOGY_RAG_THRESHOLD` | `0.5` | Similarity threshold for methodology retrieval. |
+| `EMBEDDING_MODEL_ALIAS` | `bge-base-768-v1` | Embedding model served by the inference service (768-dim, one model for every caller). |
+| `EMBEDDING_API_BASE_URL` | `https://johnalbarkaibrahim-sentimentscope.hf.space` | Base URL of the embedding inference service. |
 
-### 1. Prerequisites
+### Supabase and sessions
 
-- Python 3.10+
-- Git & Virtualenv
+| Variable | Default | Purpose |
+| -------- | ------- | ------- |
+| `SUPABASE_SERVICE_ROLE_KEY` | Value of `SUPABASE_KEY` | Service role key for privileged workers. Set it in Render; the app key is only a fallback. |
+| `SESSION_SIGNING_KEY` | (none) | Secret used to sign session ids. Without it, session issuance answers 503. |
+| `ALLOWED_ORIGINS` | `https://jouledynamics.me,https://www.jouledynamics.me` | Comma separated CORS origins. |
 
-### 2. Installation
+### Alerts and email
+
+| Variable | Default | Purpose |
+| -------- | ------- | ------- |
+| `ALERT_BASE_URL` | `RENDER_EXTERNAL_URL`, then `CONFIRMATION_BASE_URL` | Public base URL used to build confirmation and unsubscribe links. Must be the public Render URL, or links in emails break. |
+| `RESEND_API_KEY` | (none) | Resend API key, the primary email transport over HTTPS. |
+| `RESEND_FROM_ADDRESS` | `Pulse AI <onboarding@resend.dev>` | Sender identity for Resend. Must be an address on a domain verified in Resend for visitors to receive mail. |
+| `EMAIL_SMTP_HOST` | `smtp.gmail.com` | SMTP host for fallback email delivery. |
+| `EMAIL_SMTP_PORT` | `587` | SMTP port. |
+| `EMAIL_FROM_ADDRESS` | `jouledynamicscto@gmail.com` | Sender address for SMTP fallback. |
+| `EMAIL_SMTP_PASSWORD` | (none) | SMTP app password for fallback delivery. |
+| `ALERT_COOLDOWN_HOURS` | `24` | Hours before the same subscription can fire again. |
+| `MAX_SUBSCRIPTIONS_PER_EMAIL` | `5` | Subscription cap per email address. |
+| `CONFIRMATION_EXPIRY_HOURS` | `48` | Lifetime of a pending confirmation link. |
+| `OPERATOR_ALERT_EMAIL` | `john.albarka.ibrahim@gmail.com` | Address for the daily failure summary and immediate operator notices. |
+| `OPERATOR_MISSED_RUN_HOURS` | `2` | Hours without a successful worker heartbeat before the Tier 3 missed-run notice fires. |
+| `INTERNAL_ALLOWED_IPS` | (empty) | Comma separated IPs or CIDR blocks allowed to call the internal endpoints, in addition to the key header. Empty means no IP check. |
+
+### Other services and observability
+
+| Variable | Default | Purpose |
+| -------- | ------- | ------- |
+| `APP_WRITE_PROJECT_ID` | (none) | Appwrite project for report exports. |
+| `APP_WRITE_API_ENDPOINT` | (none) | Appwrite API endpoint. |
+| `APP_WRITE_API_KEY` | (none) | Appwrite API key. |
+| `APP_WRITE_BUCKET_ID` | (none) | Appwrite bucket for export files. |
+| `MAPBOX_ACCESS_TOKEN` | (none) | Mapbox token for address geocoding. |
+| `CONTACT_WHATSAPP` | (none) | WhatsApp number shown in contact actions. |
+| `MARKET_CACHE_TTL_SECONDS` | `300` | Market registry refresh interval in seconds. |
+| `GEOCODE_COUNTRY_FILTER` | (none) | ISO country code filter for Mapbox geocoding. |
+| `LANGFUSE_PUBLIC_KEY` | (none) | Langfuse public key for model-call tracing. |
+| `LANGFUSE_SECRET_KEY` | (none) | Langfuse secret key. |
+| `LANGFUSE_HOST` | `https://cloud.langfuse.com` | Langfuse host. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | (none) | OpenTelemetry traces are exported only when this is set. |
+| `DISABLE_DB_LOGGING` | (none) | Set to `1` in tests so no log rows are written to Supabase. |
+
+Render supplies `PORT` (10000 is the local fallback) and
+`RENDER_EXTERNAL_URL` at runtime; do not hard-code them.
+
+## Running locally
+
+Prerequisites: Python 3.11, Git, and a virtual environment.
 
 ```bash
-# Clone repository
 git clone https://github.com/JohnJodinho/joule-dynamics-server.git
 cd joule-dynamics-server
 
-# Create and activate virtual environment
 python -m venv venv
-
-# On Linux/macOS:
 source venv/bin/activate
 
-# On Windows (PowerShell):
-.\venv\Scripts\Activate.ps1
-```
-
-```bash
-# Install dependencies
 pip install -r requirements.txt
 ```
 
-### 3. Environment Configuration (`.env`)
-
-Create a `.env` file in the project root with the following parameters:
-
-```env
-# ── Core Server Configuration ──
-PORT=10000
-HOST=0.0.0.0
-ALLOWED_ORIGINS=*
-
-# ── Remote Embedding Inference API ──
-EMBEDDING_MODEL_API_KEY=your_embedding_service_RAG_API_KEY
-EMBEDDING_API_BASE_URL=https://johnalbarkaibrahim-sentimentscope.hf.space
-
-# ── Groq LPU Inference ──
-GROQ_API_KEY=gsk_your_groq_api_key_here
-GROQ_ROUTE_MODEL=openai/gpt-oss-20b
-GROQ_FALLBACK_ROUTE_MODEL=qwen/qwen3.8-27b
-GROQ_SYNTHESIS_MODEL=openai/gpt-oss-120b
-GROQ_FALLBACK_SYNTHESIS_MODEL=qwen/qwen3.8-27b
-
-# ── Supabase Database & Vectors ──
-SUPABASE_URL=https://your-project.supabase.co
-SUPABASE_KEY=your_supabase_anon_key
-SUPABASE_SERVICE_ROLE_KEY=your_supabase_service_role_key
-
-# ── Resend Email Dispatch (Primary - HTTPS 443) ──
-RESEND_API_KEY=re_your_resend_api_key_here
-RESEND_FROM_ADDRESS=Pulse AI <alerts@jouledynamics.me>
-
-# ── Alert Subscriptions Configuration ──
-ALERT_BASE_URL=https://your-service.onrender.com
-INTERNAL_API_KEY=your_secure_internal_cron_key
-ALERT_COOLDOWN_HOURS=24
-MAX_SUBSCRIPTIONS_PER_EMAIL=5
-CONFIRMATION_EXPIRY_HOURS=48
-
-# ── Fallback SMTP Configuration (Optional) ──
-EMAIL_SMTP_HOST=smtp.gmail.com
-EMAIL_SMTP_PORT=587
-EMAIL_FROM_ADDRESS=jouledynamicscto@gmail.com
-EMAIL_SMTP_PASSWORD=your_app_specific_password
-
-# ── Langfuse Observability ──
-LANGFUSE_PUBLIC_KEY=pk-lf-your_public_key
-LANGFUSE_SECRET_KEY=sk-lf-your_secret_key
-LANGFUSE_HOST=https://cloud.langfuse.com
-
-# ── Appwrite Storage (Report Exports) ──
-APP_WRITE_PROJECT_ID=your_project_id
-APP_WRITE_API_ENDPOINT=https://cloud.appwrite.io/v1
-APP_WRITE_API_KEY=your_appwrite_api_key
-APP_WRITE_BUCKET_ID=your_bucket_id
-
-# ── Geospatial & Contacts ──
-MAPBOX_ACCESS_TOKEN=your_mapbox_token
-CONTACT_EMAIL=hello@jouledynamics.com
-CONTACT_WHATSAPP=1234567890
-```
-
-### 4. Run Development Server
+Create a `.env` file in the project root with the required
+variables from the Configuration section above (at minimum
+`GROQ_API_KEY`, `SUPABASE_URL`, `SUPABASE_KEY`,
+`EMBEDDING_MODEL_API_KEY`, `CONTACT_EMAIL` and
+`INTERNAL_API_KEY`).
 
 ```bash
 uvicorn main:app --host 0.0.0.0 --port 10000 --reload
 ```
 
-Interactive Swagger documentation will be accessible at `http://localhost:10000/docs`.
+Interactive API documentation is at `http://localhost:10000/docs`.
 
----
+The Docker image is built from the root `Dockerfile` (Python
+3.11 slim, runs as a non-root user) and starts two uvicorn
+workers with a 60 second keep-alive timeout. A container health
+check calls `/health` every 30 seconds.
 
-## 8. Render Deployment & Scheduled Wake
+## Testing
 
-Render deploys the repository using the root `Dockerfile`. The container listens on Render's injected `PORT` (with `10000` as the local fallback); do not hard-code a production port in the Render dashboard.
+The suite is pytest, with mocked Groq, Supabase, embedding
+service and network calls. No test touches a live service.
 
-The GitHub Actions workflow `.github/workflows/render-wake.yml` calls `/health` hourly. Set the repository Actions secret `RENDER_API_ENDPOINT` to the Render base URL (for example `https://your-service.onrender.com`) or the full health URL; the workflow adds `/health` when needed. No Render API token is needed because the action makes a public health request. On Render's Free plan an hourly ping wakes a sleeping service but does not keep it continuously awake; Render may spin it down again after its inactivity window.
+```bash
+pip install pytest
+python -m pytest tests/ -q
+```
 
-The GitHub Actions workflow `.github/workflows/alert-scheduler.yml` runs the alert workers: hourly it calls `POST /api/v1/internal/evaluate-alerts` and `POST /api/v1/internal/send-digests`, and once a day at 03:15 UTC it calls `POST /api/v1/internal/cleanup-alerts`. Digests are sent only at the hour each subscriber chose (UTC), stored in the `digest_hour` column. It needs two repository Actions secrets: `RENDER_API_ENDPOINT` and `INTERNAL_API_KEY`, the second holding the same value as the Render env var of that name. Each run logs the counts checked, fired, sent or deleted.
+Test environment (the suite sets these itself where needed, but
+they are required for a manual run):
 
-The embedding service remains a separate authenticated service. Its base URL defaults to the current endpoint shown above and can be overridden with `EMBEDDING_API_BASE_URL`. Set the API key only in Render's environment and never in browser code or source control.
+```bash
+export CONTACT_EMAIL=test@example.com
+export INTERNAL_API_KEY=test-internal-key
+export DISABLE_DB_LOGGING=1
+export SUPABASE_URL=https://dummy.supabase.co
+export SUPABASE_KEY=dummy-jwt-shaped-value
+export no_proxy=localhost,127.0.0.1
+export NO_PROXY=localhost,127.0.0.1
+```
 
-### Render Environment Variables and Secrets
+Unset the proxy variables for the test run, so mocked calls are
+not routed through any egress proxy. Two tests are known to fail
+when run with the full suite but pass in isolation (wording tests
+in `test_phase2_ws5_failure_handling.py`); a third, the daily
+quota notice test in `test_phase2_ws7_operator_alerts.py`, is
+time sensitive around the date boundary. Treat any other failure
+as a real regression.
 
-Set applicable values in the Render service's **Environment** page. Keep secret values out of the repository. The wake workflow uses one separate GitHub Actions secret.
+## Deployment
 
-| Variable / secret                             | Required                               | Purpose / source                                                                                                                                          |
-| --------------------------------------------- | -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GROQ_API_KEY`                                | Yes                                    | Secret for Groq routing, synthesis, and RAG chat.                                                                                                         |
-| `SUPABASE_URL`                                | Yes                                    | Supabase project URL.                                                                                                                                     |
-| `SUPABASE_KEY`                                | Yes                                    | Supabase app key used for database access and startup ingestion.                                                                                          |
-| `SUPABASE_SERVICE_ROLE_KEY`                   | Recommended                            | Secret for privileged alert workers; falls back to `SUPABASE_KEY` if unset.                                                                               |
-| `EMBEDDING_MODEL_API_KEY`                     | Yes                                    | Secret: copy the embedding service's `RAG_API_KEY` value. `RAG_API_KEY` is accepted as a compatibility fallback, but use the explicit variable in Render. |
-| `EMBEDDING_API_BASE_URL`                      | Optional                               | Embedding API base URL; defaults to `https://johnalbarkaibrahim-sentimentscope.hf.space`.                                                                 |
-| `INTERNAL_API_KEY`                            | Required for internal worker endpoints | Secret used by `X-Internal-Key` authorization.                                                                                                            |
-| `ALERT_BASE_URL`                              | Recommended                            | Public Render URL used to construct alert and confirmation links; defaults to Render's `RENDER_EXTERNAL_URL` when present.                                |
-| `CONFIRMATION_BASE_URL`                       | Optional legacy alias                  | Used only when `ALERT_BASE_URL` and Render's `RENDER_EXTERNAL_URL` are unset.                                                                             |
-| `RESEND_API_KEY`                              | Optional if SMTP is configured         | Secret for the primary alert email provider.                                                                                                              |
-| `RESEND_FROM_ADDRESS`                         | Optional                               | Resend sender identity. Must be an address on a domain verified in Resend, for example `Pulse AI <alerts@jouledynamics.me>`. The `onboarding@resend.dev` test sender can only send to the Resend account email, so visitors would never receive mail (RES-01).                                                                                   |
-| `EMAIL_SMTP_PASSWORD`                         | Optional if Resend is configured       | SMTP app password for fallback email delivery.                                                                                                            |
-| `EMAIL_SMTP_HOST`                             | Optional                               | SMTP host; defaults to `smtp.gmail.com`.                                                                                                                  |
-| `EMAIL_SMTP_PORT`                             | Optional                               | SMTP port; defaults to `587`.                                                                                                                             |
-| `EMAIL_FROM_ADDRESS`                          | Optional                               | SMTP sender address; has a default in `config.py`.                                                                                                        |
-| `APP_WRITE_PROJECT_ID`                        | Needed for report exports              | Appwrite project identifier.                                                                                                                              |
-| `APP_WRITE_API_ENDPOINT`                      | Needed for report exports              | Appwrite API endpoint.                                                                                                                                    |
-| `APP_WRITE_API_KEY`                           | Needed for report exports              | Secret for Appwrite API access.                                                                                                                           |
-| `APP_WRITE_BUCKET_ID`                         | Needed for report exports              | Appwrite export bucket identifier.                                                                                                                        |
-| `MAPBOX_ACCESS_TOKEN`                         | Needed for geocoding                   | Secret token for Mapbox geocoding.                                                                                                                        |
-| `LANGFUSE_PUBLIC_KEY`                         | Optional                               | Langfuse observability public key.                                                                                                                        |
-| `LANGFUSE_SECRET_KEY`                         | Optional                               | Secret Langfuse observability key.                                                                                                                        |
-| `LANGFUSE_HOST`                               | Optional                               | Langfuse host; defaults to `https://cloud.langfuse.com`.                                                                                                  |
-| `GROQ_ROUTE_MODEL`                            | Optional                               | Override routing model; see `config.py` for default.                                                                                                      |
-| `GROQ_FALLBACK_ROUTE_MODEL`                   | Optional                               | Override fallback routing model.                                                                                                                          |
-| `GROQ_SYNTHESIS_MODEL`                        | Optional                               | Override synthesis model.                                                                                                                                 |
-| `GROQ_FALLBACK_SYNTHESIS_MODEL`               | Optional                               | Override fallback synthesis model.                                                                                                                        |
-| `CHAT_MAX_CONCURRENT_TURNS`                   | Optional                               | Admission control (Phase 2 WS6): how many chat turns run at once; defaults to `1`. Turns run one at a time; excess turns answer 429 with a try-again message instead of burning quota. Raise only with a paid Groq tier. |
-| `CHAT_ADMISSION_RETRY_AFTER_SECONDS`          | Optional                               | Fallback N seconds for the admission 429 try-again message when no running turn is tracked; defaults to `30`. Normally N comes from the running turn's remaining 30 second route budget. |
-| `RAG_MAX_CONCURRENT_TURNS`                    | Optional                               | Amara gate (John's decision 29 Dec 2026): how many Amara RAG turns run at once; defaults to `1`. Independent of the chat gate; excess turns answer 429 with a try-again message instead of burning the shared Groq quota. Raise only with a paid Groq tier. |
-| `RAG_ADMISSION_RETRY_AFTER_SECONDS`           | Optional                               | Fallback N seconds for the Amara admission 429 try-again message when no running turn is tracked; defaults to `30`. Normally N comes from the running turn's remaining 30 second route budget. |
-| `MARKET_CACHE_TTL_SECONDS`                    | Optional                               | Market registry refresh interval in seconds; defaults to `300`.                                                                                           |
-| `GEOCODE_COUNTRY_FILTER`                      | Optional                               | ISO country code filter for Mapbox geocoding.                                                                                                             |
-| `ALERT_COOLDOWN_HOURS`                        | Optional                               | Alert cooldown in hours; defaults to `24`.                                                                                                                |
-| `MAX_SUBSCRIPTIONS_PER_EMAIL`                 | Optional                               | Subscription cap per address; defaults to `5`.                                                                                                            |
-| `CONFIRMATION_EXPIRY_HOURS`                   | Optional                               | Pending confirmation lifetime; defaults to `48`.                                                                                                          |
-| `CONTACT_EMAIL`                               | Optional                               | Contact action email address.                                                                                                                             |
-| `CONTACT_WHATSAPP`                            | Optional                               | Contact action WhatsApp number.                                                                                                                           |
-| `RENDER_API_ENDPOINT` (GitHub Actions secret) | Yes for scheduled wake                 | Full public health URL, e.g. `https://your-service.onrender.com/health`; configure under repository **Settings → Secrets and variables → Actions**.       |
+Render deploys this repository using the root `Dockerfile`. The
+container listens on the `PORT` Render injects, with 10000 as the
+local fallback. Set the environment variables in the Render
+service's Environment page, keeping secret values out of the
+repository.
 
-Render supplies `PORT` and `RENDER_EXTERNAL_URL` at runtime; do not hard-code them. `HOST` and `ALLOWED_ORIGINS` are shown in some local templates but are not currently read by this application. The `RAG_API_KEY` itself belongs only in the embedding service's secret configuration; copy its value to Render as `EMBEDDING_MODEL_API_KEY`.
+Two GitHub Actions workflows run against the deployed service:
+
+- `.github/workflows/render-wake.yml` calls `/health` hourly. It
+  needs the repository Actions secret `RENDER_API_ENDPOINT`
+  (the public health URL). On Render's free plan an hourly ping
+  wakes a sleeping service but does not keep it continuously
+  awake.
+- `.github/workflows/alert-scheduler.yml` runs the alert workers:
+  hourly it calls `POST /api/v1/internal/evaluate-alerts` and
+  `POST /api/v1/internal/send-digests`, and once a day at 03:15
+  UTC it calls `POST /api/v1/internal/cleanup-alerts` and the
+  daily summary. It needs two repository Actions secrets,
+  `RENDER_API_ENDPOINT` and `INTERNAL_API_KEY`, the second holding
+  the same value as the Render env var of that name.
+
+A UptimeRobot monitor ("Joule Dynamics backend") checks
+`HEAD /health` every 5 minutes and keeps the service awake on
+the free plan. It checks with HEAD, which is why the health
+endpoints answer HEAD explicitly.
+
+## Operations and monitoring
+
+### Logs
+
+Every log record is one JSON object with timestamp, level, logger
+name, request id, session id, route, message and a details object.
+Records go to stderr (so they appear in the Render log stream)
+and to the `public.app_logs` table in Supabase, written by a
+background listener thread in small batches, so logging never
+slows a request. Logs are never written to a local file.
+
+Useful row markers in `app_logs`: `[groq_call]` for model calls,
+`[agent_loop] cap_hit` for turns that hit the call cap,
+`[agent_loop] db_summary` for database calls per turn,
+`[agent_loop] admission_rejected` and `[rag] admission_rejected`
+for turns turned away at capacity, `[worker-heartbeat]` for
+worker runs, `[operator-alert]` for notices already sent.
+
+Every Groq attempt writes a `[groq_call]` row, including failed
+attempts, which are marked `error` with the error text and Groq
+code, so the ledger counts attempts and not just successes. When
+a retry is skipped by the deadline check, the final error names
+the attempts actually made instead of claiming the retries were
+exhausted. One gap remains: the streaming synthesis path calls
+the Groq client directly and writes no `[groq_call]` row, so
+streamed turns are missing from the ledger.
+
+### Tracing
+
+Model calls are traced with Langfuse; the client is created at
+startup and a failed auth check is logged but never stops the
+app. OpenTelemetry instruments FastAPI requests, httpx calls and
+Groq calls, and exports spans only when
+`OTEL_EXPORTER_OTLP_ENDPOINT` is set.
+
+### Operator alerts
+
+A daily failure summary arrives by email at about 03:15 UTC
+with the daily cleanup job. It lists failure counts for the last
+24 hours by mode (`groq_call`, `embed`, `rpc`, `resend_send`,
+`digest_send`, `session_store`, `dashboard_read`,
+`admission_control`, `cap_hit`), or "No failures recorded."
+Immediate (Tier 3) notices arrive at once, at most once per
+window: daily Groq allowance used up, no scheduler heartbeat in
+2 hours, background sends failing 3 runs in a row, embedding
+failing 3 turns in a row, database down for more than one check.
+
+When the daily Groq allowance is used up, chat answers "The
+daily AI allowance is used up. Chat will be back tomorrow."
+until midnight UTC. Nothing is broken; do not retry turns, as
+each retry spends quota that is already gone.
+
+To check the scheduler heartbeat, look at recent runs of the
+Alert scheduler workflow in GitHub Actions, or query `app_logs`
+for `[worker-heartbeat]` rows in the last 2 hours.
+
+### Known limits
+
+- One turn at a time works, but only just: a single turn took
+  26.6 seconds against the 30 second budget in the 30 Dec 2026
+  evaluation. Two turns admitted at once both timed out, because
+  each needs about 3 main-model calls and those calls ran about
+  11 seconds each under token-limit pressure.
+- The per-minute token limit (8,000) is the concurrency
+  bottleneck, not the daily 100 requests.
+- The free tier supports roughly 30 chat turns a day before the
+  daily quota is gone; the operating budget is 25 turns a day.
+- The scheduler depends on GitHub Actions; missed runs delay
+  alerts and digests until the next run that lands.
+- Amara and tool discovery log an embedding failure but no
+  success row, so the "embedding failing 3 turns in a row"
+  notice counts methodology turns only.
+
+## Measured performance
+
+Measured in a single evaluation pass on 30 Dec 2026, 07:06 to
+08:11 UTC, against the live Render deployment on the Groq free
+tier with 2 workers. Conditions: route model gpt-oss-20b,
+synthesis model gpt-oss-120b, fallback qwen3.8-27b, embedding
+BGE-base 768-dim, 30 second route budget, 3 main-model calls
+per turn.
+
+| Area | Result |
+| ---- | ------ |
+| Amara RAG (15 questions) | 15 of 15 retrieved and grounded, p50 1.46s, max 3.28s |
+| Methodology RAG (12 questions) | 11 of 12 retrieved, 12 of 12 answers correct, p50 about 6.5s |
+| Single chat turn | 26.61s against the 30s budget |
+| Streaming, time to first token | 3.46s and 3.94s in two turns |
+| Load, 1 concurrent turn | 1 of 1 completed |
+| Load, 2 concurrent turns | 1 of 2 completed, 1 admission 429 in 1.19s |
+| Load, 3 concurrent turns | 0 of 3, 1 admission 429, 2 timed out at 30s |
+| Load, 5 concurrent turns | 0 of 5, 3 admission 429s, 2 timed out at 30s |
+| Cap probe | 3 main-model calls, exactly the cap, degraded flag and notice shown |
+| Amara gate probe | 1 of 2 turns admitted, the other answered 429 in 0.8s |
+| Groq use, main model | 63 attempts in the run; dashboard showed 70 requests that day, the difference being attempts outside the run plus failed attempts the old ledger did not record |
+| Resend | Confirmation, unsubscribe, digest send and first live alert fire all proven with real links and real mails |
+
+## Project structure
+
+```
+.
+├── main.py                  FastAPI app, middleware, tracing setup, service root
+├── config.py                Every setting, read from environment variables
+├── requirements.txt         Pinned dependencies
+├── Dockerfile               Python 3.11 slim, 2 uvicorn workers
+├── kb_docs.py               Amara Home and Kitchen knowledge base
+├── methodology_kb.json      Methodology knowledge base for PATH_B questions
+├── unified_ingest.py        Idempotent sync of methodology documents and embeddings
+├── routes/
+│   ├── __init__.py          Mounts the v1 router
+│   └── v1/
+│       ├── __init__.py      Aggregates the v1 sub-routers
+│       ├── real_estate.py   Pulse AI chat, sessions, dashboard data
+│       ├── rag.py           Amara RAG chat and knowledge base refresh
+│       ├── health.py        Liveness, health and readiness probes
+│       └── alerts.py        Alert confirm and unsubscribe, internal workers
+├── services/
+│   ├── agent_loop.py        Chat turn orchestration, admission, streaming
+│   ├── query_router.py      Intent classification (PATH_A, PATH_B, BOTH, ...)
+│   ├── groq_client.py       Groq calls, retries, call budget, failure logging
+│   ├── groq_service.py      Groq client setup
+│   ├── embedding_service.py BGE embedding calls to the inference service
+│   ├── tool_executor.py     Tool dispatch to Supabase RPCs
+│   ├── tools.py             Tool registry and execution
+│   ├── tool_schemas.py      Tool schemas for the synthesis model
+│   ├── property_tool_schemas.py  Market and property tool schemas
+│   ├── tool_compressor.py   Dynamic tool discovery by embedding rank
+│   ├── universal_tool_schemas.py Universal action tools
+│   ├── alert_tool_schema.py Alert subscription tool schema
+│   ├── action_resolver.py   Follow-up action chips
+│   ├── supabase_service.py  Supabase client and data access
+│   ├── market_registry.py   Market registry cache
+│   ├── session.py           Session issue, verification, history
+│   ├── rate_limiter.py      Per-session and per-IP rate limits
+│   ├── rag_admission.py     Amara admission gate
+│   ├── alert_service.py     Alert subscription provisioning and email
+│   ├── email_service.py     Resend primary and SMTP fallback dispatch
+│   ├── operator_alerts.py   Daily summary and Tier 3 operator notices
+│   ├── worker_heartbeat.py  Worker heartbeat rows in app_logs
+│   ├── observability.py     Structured JSON logging to stderr and app_logs
+│   ├── prompts.py           System prompts
+│   └── appwrite_service.py  Report exports to Appwrite storage
+├── workers/
+│   ├── alert_evaluator.py   Evaluates active subscriptions
+│   ├── digest_sender.py     Compiles and sends digests
+│   └── alert_cleanup.py     Deletes unconfirmed subscriptions
+└── tests/                   Pytest suite, mocked external calls
+```
+
+## Security notes
+
+- Anonymous database access to price data is revoked; live
+  anonymous read attempts are rejected. Privileged workers use
+  the service role key, and the rate-limit store is writable by
+  the service role only.
+- The internal worker endpoints are protected by the
+  `X-Internal-Key` header, with an optional IP allowlist as a
+  second barrier.
+- Session ids are server-signed with `SESSION_SIGNING_KEY` and
+  carried in an HttpOnly cookie.
+- No secret belongs in source control. Keys live in Render
+  environment variables and GitHub Actions secrets only.
