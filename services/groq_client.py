@@ -397,6 +397,28 @@ def _retry_delay(exc: Exception, attempt: int, base_delay: float) -> float:
     return base_delay * (2 ** attempt)
 
 
+def _log_groq_call_failure(model: str, started: float,
+                           exc: Exception) -> None:
+    """One [groq_call] row for a failed attempt, so the app_logs
+    ledger counts attempts, not just successes. The row mirrors the
+    sync variant's error row: model, latency, error text, Groq code
+    and the remaining counts from the response headers. Without it a
+    structural 400 or any other non-retryable failure left no row at
+    all, and an ok-row ledger undercounted what Groq actually saw."""
+    latency_ms = (time.monotonic() - started) * 1000
+    logger.warning(
+        f"[groq_call] model={model} error latency_ms={latency_ms:.0f}",
+        extra={"details": {
+            "model": model,
+            "latency_ms": round(latency_ms, 1),
+            "status": "error",
+            "error": str(exc)[:500],
+            "groq_code": _groq_error_code(exc),
+            **_ratelimit_remaining(_headers_from_error(exc)),
+        }},
+    )
+
+
 async def groq_call(
     *,
     model: str,
@@ -442,10 +464,18 @@ async def groq_call(
     (the deadline check below). turn_deadline is a time.monotonic()
     value for callers that carry no budget, such as the router; the
     budget deadline wins when both are given.
+
+    Failed attempts log a [groq_call] row marked error, the same as
+    the sync variant, so the ledger counts attempts, not just
+    successes. When the loop ends, the final error names the attempts
+    actually made: a retry skipped by the deadline check is reported
+    as such, never as retries exhausted.
     """
     if max_retries is None:
         max_retries = GROQ_MAX_RETRIES_PER_CALL
     last_exc = None
+    attempts_made = 0
+    retry_skipped_deadline = False
 
     if budget is not None:
         attempts_allowed = min(max_retries, budget.remaining_for(model))
@@ -468,11 +498,13 @@ async def groq_call(
         effective_deadline = budget.turn_deadline
 
     for attempt in range(attempts_allowed):
+        attempts_made = attempt + 1
         if budget is not None:
             # Decrement before sending, so a timed-out or failed call
             # still counts. Raises BudgetExhausted when empty.
             budget.acquire(model)
         try:
+            started = time.monotonic()
             kwargs = dict(
                 model=model,
                 messages=messages,
@@ -490,7 +522,6 @@ async def groq_call(
                 kwargs["response_format"] = response_format
 
             loop = asyncio.get_event_loop()
-            started = time.monotonic()
             result, headers = await asyncio.wait_for(
                 loop.run_in_executor(
                     None,
@@ -537,6 +568,7 @@ async def groq_call(
         except Exception as exc:
             last_exc = exc
             if is_structural_error(exc):
+                _log_groq_call_failure(model, started, exc)
                 raise
             # Phase 2 WS5 (FM4): a daily-limit 429 is never retried.
             # Log the limit type, the Groq error code and the remaining
@@ -572,7 +604,10 @@ async def groq_call(
                             > effective_deadline):
                         # A retry that cannot finish inside the turn
                         # budget is never started; the caller moves on
-                        # to the fallback model instead.
+                        # to the fallback model instead. Remember the
+                        # skip, so the final error says how many
+                        # attempts were actually made.
+                        retry_skipped_deadline = True
                         logger.warning(
                             f"[groq_call] {model} skipping retry: turn "
                             f"past 20s, delay {delay:.1f}s would pass "
@@ -603,6 +638,7 @@ async def groq_call(
                 )
                 await asyncio.sleep(delay)
             else:
+                _log_groq_call_failure(model, started, exc)
                 raise
 
     if budget_limited and budget is not None \
@@ -615,8 +651,17 @@ async def groq_call(
             f"(cap {budget.cap_for(model)})"
         ) from last_exc
 
+    if retry_skipped_deadline:
+        # Fewer attempts were made than allowed: the retry was never
+        # started, so the error says how many were actually made
+        # instead of claiming the retries were exhausted.
+        raise RuntimeError(
+            f"groq_call: {attempts_made} of {attempts_allowed} attempts "
+            f"made for model={model}; retry skipped, turn past deadline"
+        ) from last_exc
+
     raise RuntimeError(
-        f"groq_call: all {attempts_allowed} retries exhausted for model={model}"
+        f"groq_call: all {attempts_allowed} attempts failed for model={model}"
     ) from last_exc
 
 
