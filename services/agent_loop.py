@@ -26,6 +26,9 @@ from services.groq_client import (
     BudgetExhausted,
     DailyLimitExceeded,
     MainModelBudget,
+    _log_groq_call_failure,
+    _log_groq_call_stream_success,
+    _log_groq_call_timeout,
     classify_rate_limit,
     extract_failed_generation,
     groq_call,
@@ -871,6 +874,7 @@ async def _stream_synthesis(synth_messages: list[dict], loop: asyncio.AbstractEv
                 _log_cap_hit(budget, "synthesis", model)
                 continue
         try:
+            started = time.monotonic()
             stream = await asyncio.wait_for(
                 loop.run_in_executor(
                     None,
@@ -900,9 +904,16 @@ async def _stream_synthesis(synth_messages: list[dict], loop: asyncio.AbstractEv
                     yield {"type": "token", "token": clean_token}
 
             synthesis_succeeded = True
+            # The streamed attempt counts in the [groq_call] ledger
+            # like a non-streaming one, so the log counts attempts,
+            # not just successes on the other path. The stream
+            # exposes no usage object, so the row carries model,
+            # latency and status, with no token counts.
+            _log_groq_call_stream_success(model, started)
             _log_model_answered(model, "streaming_synthesis")
             break
         except asyncio.TimeoutError:
+            _log_groq_call_timeout(model, GROQ_CALL_TIMEOUT_SECONDS)
             logger.warning(
                 f"[stream_loop] synthesis timed out on {model} after "
                 f"{GROQ_CALL_TIMEOUT_SECONDS}s")
@@ -911,6 +922,9 @@ async def _stream_synthesis(synth_messages: list[dict], loop: asyncio.AbstractEv
             # (this path bypasses groq_call), so the error is
             # classified here: a daily limit counts toward the
             # all-models-daily outcome, anything else moves on.
+            # Either way the attempt writes a [groq_call] error row,
+            # as the non-streaming path does, so the ledger counts it.
+            _log_groq_call_failure(model, started, exc)
             if classify_rate_limit(exc) == "daily":
                 logger.warning(
                     f"[stream_loop] synthesis daily limit on {model}")

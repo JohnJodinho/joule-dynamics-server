@@ -120,10 +120,10 @@ def _at(minutes_ago, base=NOW):
     return (base - timedelta(minutes=minutes_ago)).isoformat()
 
 
-def _notice_row(alert, minutes_ago=30):
+def _notice_row(alert, minutes_ago=30, base=NOW):
     return {"message": oa.OPERATOR_ALERT_MESSAGE,
             "details": {"alert": alert, "sent": True},
-            "created_at": _at(minutes_ago)}
+            "created_at": _at(minutes_ago, base=base)}
 
 
 def _heartbeat_row(worker, run_id, minutes_ago, phase="complete",
@@ -204,9 +204,16 @@ class TestDailyQuotaNotice:
             assert mail.await_count == 1
             # The first notice row lands in app_logs through the log
             # handler; seed it here as that write would have stored it.
+            # This is an endpoint test, so the row is stamped relative
+            # to real current time: the route calls the notice check
+            # with no now argument, so a row dated from the fixed NOW
+            # clock would fall outside the real-today window once
+            # real time moves on (the same staleness PR #29 fixed in
+            # the heartbeat endpoint tests).
             fake.rows.append(
                 _notice_row(oa.ALERT_DAILY_QUOTA_EXHAUSTED,
-                            minutes_ago=5))
+                            minutes_ago=5,
+                            base=datetime.now(timezone.utc)))
             second = TestClient(app).post(
                 "/api/v1/real-estate/chat",
                 json={"message": "hello", "session_id": "x"})
