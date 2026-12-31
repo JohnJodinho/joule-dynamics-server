@@ -419,6 +419,46 @@ def _log_groq_call_failure(model: str, started: float,
     )
 
 
+def _log_groq_call_stream_success(model: str, started: float) -> None:
+    """One [groq_call] row for a streamed synthesis attempt that
+    answered, so the app_logs ledger counts it like a non-streaming
+    call. The stream exposes no usage object (the call does not pass
+    stream_options include_usage), so the token counts are absent;
+    the row carries model, latency and status, plus a stream marker
+    so the ledger can tell streamed rows apart."""
+    latency_ms = (time.monotonic() - started) * 1000
+    logger.info(
+        f"[groq_call] model={model} ok "
+        f"latency_ms={latency_ms:.0f}",
+        extra={"details": {
+            "model": model,
+            "latency_ms": round(latency_ms, 1),
+            "status": "ok",
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "total_tokens": None,
+            "tools": False,
+            "stream": True,
+        }},
+    )
+
+
+def _log_groq_call_timeout(model: str, timeout_seconds: float) -> None:
+    """One [groq_call] row for a call that timed out, mirroring the
+    timeout row groq_call writes. The latency is the timeout the
+    caller actually waited, passed in because the caller may run
+    under its own timeout value."""
+    logger.warning(
+        f"[groq_call] {model} timed out after "
+        f"{timeout_seconds}s; not retrying",
+        extra={"details": {
+            "model": model,
+            "latency_ms": timeout_seconds * 1000,
+            "status": "timeout",
+        }},
+    )
+
+
 async def groq_call(
     *,
     model: str,
